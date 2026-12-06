@@ -10190,12 +10190,13 @@ def sr_df():
     if _SR_LIVE_DF["key"] == key:
         return _SR_LIVE_DF["df"]
     # 뒤에서 자료를 받는 중이면 다 받을 때까지 지금 자료 그대로 (받는 메모리 + 다시 만드는 메모리가 겹치지 않게)
-    if _SR_LIVE_DF["df"] is not None and (_SR_LIVE["busy"] or _TRIP_TOILET_LIVE["busy"]):
+    if _SR_LIVE_DF["df"] is not None and (_SR_LIVE["busy"] or _TRIP_TOILET_LIVE["busy"] or _sr_restart_pending()):
         return _SR_LIVE_DF["df"]
     with _HEAVY_LOCK:
         if _SR_LIVE_DF["key"] == key:
             return _SR_LIVE_DF["df"]
-        return _sr_df_build(base, rows, key)
+        with ops_doing("안전로드 지도 자료 합치기"):
+            return _sr_df_build(base, rows, key)
 
 
 def _sr_df_build(base, rows, key):
@@ -10874,6 +10875,7 @@ def _sr_live_refresh(due, old_counts):
     try:
         for cat in due:
             try:
+                ops_log(f"안전로드 {cat} 받기 시작", now=True)
                 _SR_LIVE["note"][cat] = ""
                 _SR_LIVE["cur"], _SR_LIVE["prog"] = cat, "시작"
                 _sr_heartbeat(force=True)
@@ -10890,15 +10892,16 @@ def _sr_live_refresh(due, old_counts):
                 _SR_LIVE["fail"].pop(cat, None)
                 _SR_LIVE["note"][cat] = f"{len(df):,}건 · " + ", ".join(f"{k} {v:,}" for k, v in stats.items()) + f" · {kept}"
                 _SR_LIVE["ver"] += 1
-                print(f"[자료 갱신] 안전로드 {cat}: {len(df):,}건, {kept}", flush=True)
+                ops_log(f"[자료 갱신] 안전로드 {cat}: {len(df):,}건, {kept}", now=True)
                 _sr_restart_mark(kept == "저장소 보관")
             except _SrStop as e:
                 _SR_LIVE["note"][cat] = f"중단: {e}"
+                ops_log(f"[자료 갱신] 안전로드 {cat} 중단: {e}", now=True)
                 break
             except Exception as e:
                 _SR_LIVE["note"][cat] = f"갱신 실패: {e}"
                 _SR_LIVE["fail"][cat] = time.time()   # 실패하면 다음 날 새벽에 다시
-                print(f"[자료 갱신] 안전로드 {cat} 갱신 실패: {e}", flush=True)
+                ops_log(f"[자료 갱신] 안전로드 {cat} 갱신 실패: {e}", now=True)
             finally:
                 _sr_kakao_save()
     finally:
@@ -10910,6 +10913,7 @@ def _sr_live_refresh(due, old_counts):
             _sr_store_put("refresh_lock.txt", b'{"t": 0}', "application/json")
         except Exception:
             pass
+        _sr_restart_after_refresh()
 
 
 SR_LOCK_STALE = 20 * 60     # '받는 중' 표시가 20분 넘게 안 바뀌면 그 서버는 꺼진 걸로 봄 (재배포 등)
@@ -10935,6 +10939,118 @@ def _sr_mem_mb():
     except Exception:
         pass
     return 0
+
+
+# ===== 운영 기록 (Claude가 직접 읽을 수 있게) =====
+# 자료 갱신·지도 자료 다시 만들기·메모리·오류·재시작을 한 줄씩 남김. 서버가 죽어도 남도록 저장소(ops_log.txt)에 최근 500줄 보관.
+# 관리자 화면 '안전로드 자료 현황' 맨 아래 [주소 복사] → 그 주소를 Claude에게 주면 Claude가 직접 열어 봄
+import collections as _ops_collections
+import hashlib as _ops_hashlib
+OPS_LOG_OBJ = "ops_log.txt"
+OPS_LOG_MAX = 500
+_OPS = {"lines": _ops_collections.deque(maxlen=OPS_LOG_MAX), "dirty": False, "loaded": False, "high": 0,
+        "doing": {}, "reqs": {}}
+_OPS_LOCK = threading.Lock()
+
+
+def ops_log_key():
+    """기록 주소 열쇠 (Supabase 키에서 만들어서 따로 설정할 것 없음)"""
+    return _ops_hashlib.sha256(((SUPABASE_KEY or "") + "|ops-log").encode()).hexdigest()[:24]
+
+
+def ops_log(msg, now=False):
+    line = f"{datetime.now(KST).strftime('%m-%d %H:%M:%S')} [pid {os.getpid()} · {_sr_mem_mb()}MB] {msg}"
+    print("[운영기록] " + line, flush=True)
+    with _OPS_LOCK:
+        _OPS["lines"].append(line)
+        _OPS["dirty"] = True
+    if now:
+        _ops_flush()
+
+
+def _ops_flush():
+    with _OPS_LOCK:
+        if not _OPS["loaded"] or not _OPS["dirty"]:
+            return          # 예전 기록을 다 읽기 전엔 저장 안 함 (덮어써서 지워지지 않게)
+        data = "\n".join(_OPS["lines"]).encode("utf-8")
+        _OPS["dirty"] = False
+    try:
+        if not _sr_store_put(OPS_LOG_OBJ, data, "text/plain; charset=utf-8"):
+            raise RuntimeError("저장 실패")
+    except Exception:
+        with _OPS_LOCK:
+            _OPS["dirty"] = True
+
+
+class ops_doing:
+    """무거운 작업 표시: with ops_doing("지도 자료 다시 만들기"): ... → 시작·끝·걸린 시간·메모리 기록"""
+    def __init__(self, what):
+        self.what = what
+
+    def __enter__(self):
+        self.t = time.time()
+        self.k = (self.what, threading.get_ident())
+        _OPS["doing"][self.k] = self.t
+        ops_log(f"{self.what} 시작", now=True)
+
+    def __exit__(self, et, ev, tb):
+        _OPS["doing"].pop(self.k, None)
+        ops_log(f"{self.what} {'실패: ' + str(ev) if et else '끝'} ({time.time() - self.t:.1f}초)", now=True)
+        return False
+
+
+def _ops_now_doing():
+    out = []
+    now = time.time()
+    try:
+        if _SR_LIVE.get("busy"):
+            out.append(f"안전로드 자료 받는 중({_SR_LIVE.get('cur', '')} {_SR_LIVE.get('prog', '')})")
+        if _TRIP_TOILET_LIVE.get("busy"):
+            out.append("화장실 자료 받는 중")
+    except Exception:
+        pass
+    for (what, _), t in list(_OPS["doing"].items()):
+        out.append(f"{what} {now - t:.0f}초째")
+    for _, (path, t) in list(_OPS["reqs"].items()):
+        out.append(f"요청 {path} {now - t:.0f}초째")
+    return ", ".join(out) or "특별한 작업 없음"
+
+
+def _ops_watch():
+    # 1) 예전 기록 읽어 이어 붙이기
+    try:
+        got = _sr_store_get(OPS_LOG_OBJ)
+        old = got[0].decode("utf-8", "replace").splitlines() if got else []
+    except Exception:
+        old = []
+    with _OPS_LOCK:
+        _OPS["lines"] = _ops_collections.deque(old + list(_OPS["lines"]), maxlen=OPS_LOG_MAX)
+        _OPS["loaded"] = True
+        _OPS["dirty"] = True
+    ops_log(f"===== 서버 프로세스 시작 (배포 {(os.environ.get('RENDER_GIT_COMMIT') or '?')[:7]}) =====", now=True)
+    # 2) 15초마다 메모리 확인. 높아지면 그때 하던 일을 바로 저장 (이 뒤에 죽으면 이게 마지막 기록이 됨)
+    last_flush = last_prog = time.time()
+    while True:
+        time.sleep(15)
+        try:
+            mb = _sr_mem_mb()
+            for th in (350, 400, 450, 490):
+                if mb >= th > _OPS["high"]:
+                    _OPS["high"] = th
+                    ops_log(f"⚠ 메모리 {mb}MB (한도 512MB) · 지금: {_ops_now_doing()}", now=True)
+            if mb < 300:
+                _OPS["high"] = 0
+            if (_SR_LIVE.get("busy") or _TRIP_TOILET_LIVE.get("busy")) and time.time() - last_prog > 300:
+                last_prog = time.time()
+                ops_log(f"진행: {_ops_now_doing()}")
+            if time.time() - last_flush > 60:
+                last_flush = time.time()
+                _ops_flush()
+        except Exception:
+            pass
+
+
+threading.Thread(target=_ops_watch, daemon=True).start()
 
 
 def _sr_heartbeat(force=False):
@@ -11002,7 +11118,7 @@ def _sr_restart_mark(saved):
         _SR_RESTART["want"] = True
     else:
         _SR_RESTART["block"] = True
-        print("[자료 갱신] 저장소 보관 실패 → 새 자료는 이 서버가 켜져 있는 동안만 쓰임. 자동 재시작 안 함", flush=True)
+        ops_log("[자료 갱신] 저장소 보관 실패 → 새 자료는 이 서버가 켜져 있는 동안만 쓰임. 자동 재시작 안 함", now=True)
 
 
 def _sr_self_restart():
@@ -11011,15 +11127,31 @@ def _sr_self_restart():
         return False
     try:
         with open(f"/proc/{os.getppid()}/cmdline", "rb") as f:
-            if b"gunicorn" not in f.read():
-                return False
+            under = b"gunicorn" in f.read()
     except Exception:
-        return False
-    import signal
+        under = False
     _SR_RESTART["want"] = False
-    print(f"[자료 갱신] 새벽 갱신 끝, 저장소 보관 확인 → 메모리 정리를 위해 서버 프로세스 재시작 (지금 {_sr_mem_mb()}MB)", flush=True)
+    if not under:
+        return False        # 내 PC에서 python app.py로 돌릴 때는 재시작 안 함
+    import signal
+    ops_log("[자료 갱신] 갱신 끝, 저장소 보관 확인 → 메모리 정리를 위해 서버 프로세스 재시작", now=True)
     os.kill(os.getpid(), signal.SIGTERM)
     return True
+
+
+def _sr_restart_pending():
+    """갱신이 끝나 재시작을 기다리는 중 → 그동안은 지도 자료를 다시 만들지 않음 (다시 만들다 512MB 넘어 죽는 게 502의 원인)"""
+    return _SR_RESTART["want"] and not _SR_RESTART["block"]
+
+
+def _sr_restart_after_refresh():
+    """갱신이 끝나면 새벽이든 낮이든 바로 재시작 (예전엔 새벽 2~5시에만 해서, 5시 넘어 끝난 날은 아침에 터짐).
+    두 갱신 중 하나가 아직 받는 중이면 그게 끝날 때 재시작"""
+    try:
+        if not _SR_LIVE["busy"] and not _TRIP_TOILET_LIVE["busy"]:
+            _sr_self_restart()
+    except Exception as e:
+        ops_log(f"갱신 뒤 자동 재시작 실패: {e}", now=True)
 
 
 def _sr_night_loop():
@@ -11090,6 +11222,7 @@ def sr_live_tick(excel_counts):
         _SR_LIVE["cur"], _SR_LIVE["prog"] = due[0], "시작"
         _sr_lock_write(now)
         old = {c: (_SR_LIVE["count"].get(c) or excel_counts.get(c, 0)) for c in due}
+        ops_log(f"안전로드 자동 갱신 시작: 받을 항목 {', '.join(due)}")   # 잠금 중이라 저장은 뒤에서
         threading.Thread(target=_sr_live_refresh, args=(due, old), daemon=True).start()
 
 
@@ -11143,7 +11276,7 @@ def admin_get_feature():
                         "note": "", "sub": "출장 도구함 화장실 자료 중 광주·전남·전북·제주"})
     except Exception as e:
         live = [{"cat": "자동 갱신", "count": 0, "date": "", "note": f"상태 확인 실패: {e}"}]
-    return jsonify(ok=True, on=v, live=live)
+    return jsonify(ok=True, on=v, live=live, ops_url=request.host_url.replace("http://", "https://") + "ops/log?k=" + ops_log_key())
 
 
 
@@ -12124,6 +12257,20 @@ def stats():
               } else {
                 window._srLiveTimer = 1;   // 다 끝났으면 자동 새로 고침 멈춤
               }
+              if(d.ops_url){
+                const w = document.createElement('div');
+                w.style.cssText = 'padding:7px 0;border-top:1px solid #f1f5f9;';
+                w.innerHTML = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span style="font-weight:700;color:#334155;">Claude 확인용 운영 기록</span>'
+                  + '<button type="button" style="flex:none;padding:4px 12px;border:1px solid #cbd5e1;border-radius:999px;background:#fff;font-size:12px;font-weight:700;color:#334155;cursor:pointer;">주소 복사</button></div>'
+                  + '<div style="font-size:11.5px;color:#94a3b8;margin-top:3px;word-break:keep-all;">복사한 주소를 Claude에게 붙여 넣으면 갱신·메모리·오류 기록을 직접 확인합니다</div>';
+                const btn = w.querySelector('button');
+                btn.onclick = function(){
+                  const fallback = function(){ prompt('이 주소를 복사하세요', d.ops_url); };
+                  if(navigator.clipboard){ navigator.clipboard.writeText(d.ops_url).then(function(){ btn.textContent = '복사됨'; }, fallback); }
+                  else { fallback(); }
+                };
+                box.appendChild(w);
+              }
             }
           }catch(e){ showFeatureDetail(false, '확인 실패'); }
           if(!window._srLiveTimer){ window._srLiveTimer = setTimeout(function(){ window._srLiveTimer = null; loadFeatureDetail(); }, 10000); }
@@ -12958,6 +13105,55 @@ _DATA_ALL_CACHE = {"key": None, "gz": None}
 _DATA_ALL_LOCK = threading.Lock()
 
 
+@app.before_request
+def _ops_req_start():
+    if request.path.startswith(("/static", "/ops/log")):
+        return
+    _OPS["reqs"][threading.get_ident()] = (request.path, time.time())
+
+
+@app.teardown_request
+def _ops_req_end(exc=None):
+    got = _OPS["reqs"].pop(threading.get_ident(), None)
+    if got and time.time() - got[1] > 8:
+        ops_log(f"느린 요청 {got[0]} {time.time() - got[1]:.1f}초")
+
+
+def _ops_on_error(sender, exception, **extra):
+    try:
+        ops_log(f"오류 {request.method} {request.path}: {type(exception).__name__}: {exception}", now=True)
+    except Exception:
+        pass
+
+
+try:
+    from flask import got_request_exception as _ops_got_exc
+    _ops_got_exc.connect(_ops_on_error, app)
+except Exception as _e:
+    print("오류 기록 연결 실패:", _e)
+
+
+@app.route("/ops/log")
+def ops_log_view():
+    """Claude 확인용 운영 기록 (주소의 열쇠가 맞을 때만). 최신이 위"""
+    if request.args.get("k") != ops_log_key():
+        return "not found", 404
+    head = [f"지금 {datetime.now(KST).strftime('%Y-%m-%d %H:%M:%S')} · pid {os.getpid()} · 메모리 {_sr_mem_mb()}MB / 512MB",
+            f"지금 하는 일: {_ops_now_doing()}"]
+    try:
+        for x in sr_live_status():
+            head.append(f"- {x['cat']}: {x['date'] or '-'} · {x['count']:,}건 · {x['note'] or ''}")
+        head.append(f"- 화장실: {_TRIP_TOILET_LIVE.get('note') or ''}")
+    except Exception as e:
+        head.append(f"상태 확인 실패: {e}")
+    with _OPS_LOCK:
+        lines = list(_OPS["lines"])
+    body = "\n".join(head) + "\n\n===== 기록 (최신이 위) =====\n" + "\n".join(reversed(lines))
+    resp = Response(body, mimetype="text/plain; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route("/data/all")
 
 def data_all():
@@ -12969,7 +13165,7 @@ def data_all():
     with _DATA_ALL_LOCK:
         if _DATA_ALL_CACHE["key"] != key:
             _DATA_ALL_CACHE.update(key=None, gz=None)
-            with _HEAVY_LOCK:
+            with _HEAVY_LOCK, ops_doing(f"지도 전체 자료(/data/all) 만들기 {len(df):,}건"):
                 records = df.apply(row_to_dict, axis=1).tolist()
                 raw = json.dumps({"total": len(records), "too_many": False, "data": records},
                                  ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -15819,6 +16015,7 @@ def _trip_toilet_geocode(road, jibun, name):
 
 def _trip_toilet_refresh(old):
     """전국 파일을 다시 받아 기존 좌표를 이어 붙이고, 새 화장실만 카카오로 좌표를 붙인다"""
+    ops_log("출장 도구함 화장실 전국 자료 받기 시작", now=True)
     try:
         s = requests.Session()
         s.headers["User-Agent"] = "Mozilla/5.0"
@@ -15883,14 +16080,15 @@ def _trip_toilet_refresh(old):
         except Exception as e:
             kept = f"저장소 보관 실패 {e}"
         _TRIP_TOILET_LIVE.update(rows=rows, date=date, ok_at=time.time(), at=time.time(), note=f"갱신 {len(rows)}건, 새 좌표 {new}건, {kept}", fail=0.0)
-        print(f"[자료 갱신] 출장 도구함 화장실: 갱신 {len(rows)}건, 새 좌표 {new}건, {kept}", flush=True)
+        ops_log(f"[자료 갱신] 출장 도구함 화장실: 갱신 {len(rows)}건, 새 좌표 {new}건, {kept}", now=True)
         # 재시작해도 저장소에서 이 자료를 그대로 읽을 수 있을 때만 새벽 자동 재시작 허용
         _sr_restart_mark(kept == "저장소 보관" and date >= _TRIP_TOILET_CACHE["date"])
     except Exception as e:
         _TRIP_TOILET_LIVE.update(note=f"갱신 실패: {e}", fail=time.time())   # 실패하면 다음 날 새벽에 다시
-        print(f"[자료 갱신] 출장 도구함 화장실 갱신 실패: {e}", flush=True)
+        ops_log(f"[자료 갱신] 출장 도구함 화장실 갱신 실패: {e}", now=True)
     finally:
         _TRIP_TOILET_LIVE["busy"] = False
+        _sr_restart_after_refresh()
 
 
 def trip_load_toilets():
