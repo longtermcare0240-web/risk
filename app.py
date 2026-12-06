@@ -1754,7 +1754,7 @@ html body .sr-hero-deco{right:16px!important;bottom:14px!important;width:60px!im
   filter:drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 2px 4px rgba(0,0,0,.7));
   animation:rvbob .9s ease-in-out infinite}
 /* 팝업 로드뷰 크게 보기 (출장 도구함 화장실 크게 보기와 같은 모양) */
-.rv-big-btn{position:absolute;left:8px;top:8px;z-index:10;display:flex;align-items:center;gap:4px;height:30px;padding:0 10px;border:none;border-radius:999px;background:rgba(15,23,42,.72);color:#fff;font-size:12px;font-weight:700;cursor:pointer;}
+.rv-big-btn{position:absolute;right:8px;top:8px;z-index:20;display:flex;align-items:center;gap:4px;height:30px;padding:0 10px;border:none;border-radius:999px;background:rgba(15,23,42,.72);color:#fff;font-size:12px;font-weight:700;cursor:pointer;}
 .sr-big{display:none;position:fixed;inset:0;z-index:3000;background:rgba(15,20,18,.55);align-items:center;justify-content:center;padding:12px;}
 .sr-big.on{display:flex;}
 .sr-big .bbox{width:100%;max-width:720px;background:#fff;border-radius:22px;padding:16px;}
@@ -3464,15 +3464,8 @@ function legacyCopyText(text){
 
 /* 팝업 로드뷰 크게 보기: 팝업은 아래 글 때문에 로드뷰가 작아서, 버튼을 누르면 화면 가득 따로 띄움 */
 function srAddBigBtn(containerId){
-  const c = document.getElementById(containerId);
-  if(!c || c.querySelector(".rv-big-btn")) return;
-  const sid = containerId.slice(3);
-  const b = document.createElement("button");
-  b.type = "button";
-  b.className = "rv-big-btn";
-  b.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>크게 보기';
-  b.onclick = function(e){ e.stopPropagation(); openSrBigRv(sid); };
-  c.appendChild(b);
+  const b = document.getElementById(containerId + "_big");     // 버튼은 팝업 HTML에 숨겨 둠 → 로드뷰 사진이 있으면 보이게
+  if(b) b.style.display = "flex";
 }
 
 function openSrBigRv(sid){
