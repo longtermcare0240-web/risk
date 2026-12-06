@@ -3332,9 +3332,16 @@ function buildPopupHtml(item){
 
   <!-- 로드뷰 컨테이너 -->
 
-  <div id="${rvId}" style="width:100%;height:${rvHeight};border-radius:10px;border:1px solid #e5e7eb;margin-bottom:8px;background:#f1f5f9;overflow:hidden;position:relative;">
+  <div style="position:relative;margin-bottom:8px;">
+
+  <div id="${rvId}" style="width:100%;height:${rvHeight};border-radius:10px;border:1px solid #e5e7eb;background:#f1f5f9;overflow:hidden;position:relative;z-index:0;">
 
     <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;color:#94a3b8;" id="${rvId}_msg">로드뷰 불러오는 중...</div>
+
+  </div>
+
+  <!-- 크게 보기: 카카오 로드뷰 칸 안에 넣으면 로드뷰가 덮어서 안 보임 → 칸 바깥에 겹쳐 둠. 로드뷰 사진이 있을 때만 보임 -->
+  <button type="button" class="rv-big-btn" id="${rvId}_big" style="display:none;" onclick="event.stopPropagation();openSrBigRv('${sid}')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>크게 보기</button>
 
   </div>
 
