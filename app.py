@@ -7584,6 +7584,9 @@ function onPopupOpen(e){
 
   var __mlb=document.getElementById('mobileLocBtn'); if(__mlb) __mlb.style.display='none';
 
+  // 모바일: 지도 +/− 가 팝업 로드뷰 위를 덮으므로 팝업이 열려 있는 동안 숨김
+  var __zc=document.querySelector('#mobileMapPopup .leaflet-control-zoom'); if(__zc) __zc.style.display='none';
+
   const popup = e.popup;
 
   const marker = popup._source;
@@ -7666,6 +7669,8 @@ function onPopupOpen(e){
 function onPopupClose(e){
 
   var __mlb=document.getElementById('mobileLocBtn'); if(__mlb) __mlb.style.display='flex';
+
+  var __zc=document.querySelector('#mobileMapPopup .leaflet-control-zoom'); if(__zc) __zc.style.display='';
 
   // 팝업 닫히면 결과 패널 복원
 
