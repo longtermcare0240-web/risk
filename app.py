@@ -10814,12 +10814,15 @@ def _sr_live_refresh(due, old_counts):
                 _SR_LIVE["fail"].pop(cat, None)
                 _SR_LIVE["note"][cat] = f"{len(df):,}건 · " + ", ".join(f"{k} {v:,}" for k, v in stats.items()) + f" · {kept}"
                 _SR_LIVE["ver"] += 1
+                print(f"[자료 갱신] 안전로드 {cat}: {len(df):,}건, {kept}", flush=True)
+                _sr_restart_mark(kept == "저장소 보관")
             except _SrStop as e:
                 _SR_LIVE["note"][cat] = f"중단: {e}"
                 break
             except Exception as e:
                 _SR_LIVE["note"][cat] = f"갱신 실패: {e}"
                 _SR_LIVE["fail"][cat] = time.time()   # 실패하면 다음 날 새벽에 다시
+                print(f"[자료 갱신] 안전로드 {cat} 갱신 실패: {e}", flush=True)
             finally:
                 _sr_kakao_save()
     finally:
@@ -10911,6 +10914,38 @@ def _sr_is_night():
     return SR_NIGHT_HOURS[0] <= h < SR_NIGHT_HOURS[1]
 
 
+# ===== 새벽 자료 갱신 뒤 자동 재시작 =====
+# 갱신 중에 옛 자료·새 자료가 같이 올라가 메모리가 부풀고, 파이썬은 그 메모리를 잘 돌려주지 않음.
+# 그 위에서 지도 전체 자료를 다시 만들면 512MB를 넘어 서버가 죽음(502). 재시작하면 저장소에서 한 벌만 읽어 깨끗해짐.
+# 저장소 보관에 한 번이라도 실패했으면 재시작 안 함 (재시작하면 새 자료가 사라지고 다시 받기를 되풀이하므로)
+_SR_RESTART = {"want": False, "block": False}
+
+
+def _sr_restart_mark(saved):
+    if saved:
+        _SR_RESTART["want"] = True
+    else:
+        _SR_RESTART["block"] = True
+        print("[자료 갱신] 저장소 보관 실패 → 새 자료는 이 서버가 켜져 있는 동안만 쓰임. 자동 재시작 안 함", flush=True)
+
+
+def _sr_self_restart():
+    """gunicorn 밑에서 돌 때만, 이 서버 프로세스를 끝냄 → gunicorn이 곧바로 새로 띄움 (그동안 요청은 잠깐 기다렸다 처리)"""
+    if not _SR_RESTART["want"] or _SR_RESTART["block"]:
+        return False
+    try:
+        with open(f"/proc/{os.getppid()}/cmdline", "rb") as f:
+            if b"gunicorn" not in f.read():
+                return False
+    except Exception:
+        return False
+    import signal
+    _SR_RESTART["want"] = False
+    print(f"[자료 갱신] 새벽 갱신 끝, 저장소 보관 확인 → 메모리 정리를 위해 서버 프로세스 재시작 (지금 {_sr_mem_mb()}MB)", flush=True)
+    os.kill(os.getpid(), signal.SIGTERM)
+    return True
+
+
 def _sr_night_loop():
     """아무도 접속 안 하는 새벽에도 갱신이 시작되게 10분마다 확인.
     결빙·사고·주차장·AED는 토글 ON일 때만, 출장 도구함 화장실은 토글과 상관없이"""
@@ -10930,6 +10965,12 @@ def _sr_night_loop():
                     trip_load_toilets()
             except Exception as e:
                 print("화장실 새벽 갱신 확인 실패:", e)
+            try:
+                # 갱신이 끝나고 저장소에 잘 보관됐으면 서버 프로세스를 새로 띄움 (갱신 때 부푼 메모리를 비워 아침 502 방지)
+                if not _SR_LIVE["busy"] and not _TRIP_TOILET_LIVE["busy"] and _sr_self_restart():
+                    return
+            except Exception as e:
+                print("새벽 자동 재시작 실패:", e, flush=True)
             try:
                 # 새 자료가 들어왔으면 지도 전체 자료(/data/all)를 미리 다시 만들어 둠 → 아침 첫 사용자가 기다리지 않게
                 if not _SR_LIVE["busy"] and not _TRIP_TOILET_LIVE["busy"]:
@@ -15766,8 +15807,12 @@ def _trip_toilet_refresh(old):
         except Exception as e:
             kept = f"저장소 보관 실패 {e}"
         _TRIP_TOILET_LIVE.update(rows=rows, date=date, ok_at=time.time(), at=time.time(), note=f"갱신 {len(rows)}건, 새 좌표 {new}건, {kept}", fail=0.0)
+        print(f"[자료 갱신] 출장 도구함 화장실: 갱신 {len(rows)}건, 새 좌표 {new}건, {kept}", flush=True)
+        # 재시작해도 저장소에서 이 자료를 그대로 읽을 수 있을 때만 새벽 자동 재시작 허용
+        _sr_restart_mark(kept == "저장소 보관" and date >= _TRIP_TOILET_CACHE["date"])
     except Exception as e:
         _TRIP_TOILET_LIVE.update(note=f"갱신 실패: {e}", fail=time.time())   # 실패하면 다음 날 새벽에 다시
+        print(f"[자료 갱신] 출장 도구함 화장실 갱신 실패: {e}", flush=True)
     finally:
         _TRIP_TOILET_LIVE["busy"] = False
 
