@@ -1753,6 +1753,19 @@ html body .sr-hero-deco{right:16px!important;bottom:14px!important;width:60px!im
 .rvpin.sm i{border-left-width:19px;border-right-width:19px;border-top-width:30px;border-top-color:#ff1f4b;
   filter:drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 1.5px #fff) drop-shadow(0 2px 4px rgba(0,0,0,.7));
   animation:rvbob .9s ease-in-out infinite}
+/* 팝업 로드뷰 크게 보기 (출장 도구함 화장실 크게 보기와 같은 모양) */
+.rv-big-btn{position:absolute;left:8px;top:8px;z-index:10;display:flex;align-items:center;gap:4px;height:30px;padding:0 10px;border:none;border-radius:999px;background:rgba(15,23,42,.72);color:#fff;font-size:12px;font-weight:700;cursor:pointer;}
+.sr-big{display:none;position:fixed;inset:0;z-index:3000;background:rgba(15,20,18,.55);align-items:center;justify-content:center;padding:12px;}
+.sr-big.on{display:flex;}
+.sr-big .bbox{width:100%;max-width:720px;background:#fff;border-radius:22px;padding:16px;}
+.sr-big .sh{display:flex;align-items:center;gap:8px;margin-bottom:10px;}
+.sr-big .sh b{display:block;font-size:17px;color:#0f172a;}
+.sr-big .sh small{display:block;margin-top:2px;font-size:12.5px;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.sr-big .sh button{flex:none;width:36px;height:36px;border:none;border-radius:50%;background:#f1f5f9;font-size:20px;cursor:pointer;}
+.sr-big-rv{position:relative;height:min(64vh,560px);border-radius:14px;overflow:hidden;background:#f1f5f9;}
+.sr-big-msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:13px;color:#94a3b8;}
+.sr-big .nav{display:grid;gap:6px;margin-top:10px;}
+.sr-big .nav a{display:flex;align-items:center;justify-content:center;height:46px;border-radius:10px;font-weight:700;font-size:14px;text-decoration:none;}
 .sr-addr{font-size:12px;color:#6b7280;margin-top:2px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:keep-all;}
 .mobile-result-item.sr-rich .mobile-result-distance{position:static!important;transform:none!important;flex-shrink:0;align-self:center;}
 @media (max-width:900px){
@@ -3442,6 +3455,57 @@ function legacyCopyText(text){
 
 
 
+/* 팝업 로드뷰 크게 보기: 팝업은 아래 글 때문에 로드뷰가 작아서, 버튼을 누르면 화면 가득 따로 띄움 */
+function srAddBigBtn(containerId){
+  const c = document.getElementById(containerId);
+  if(!c || c.querySelector(".rv-big-btn")) return;
+  const sid = containerId.slice(3);
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "rv-big-btn";
+  b.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>크게 보기';
+  b.onclick = function(e){ e.stopPropagation(); openSrBigRv(sid); };
+  c.appendChild(b);
+}
+
+function openSrBigRv(sid){
+  const item = (window._popupItems || {})[sid];
+  if(!item) return;
+  let el = document.getElementById("srBigRv");
+  if(!el){
+    el = document.createElement("div");
+    el.id = "srBigRv";
+    el.className = "sr-big";
+    el.innerHTML = '<div class="bbox"><div class="sh"><div style="flex:1;min-width:0"><b id="srBigT"></b><small id="srBigA"></small></div>' +
+      '<button type="button" aria-label="닫기" onclick="closeSrBigRv()">×</button></div>' +
+      '<div class="sr-big-rv" id="srBigPano"></div><div class="nav" id="srBigNav"></div></div>';
+    el.addEventListener("click", function(e){ if(e.target === el) closeSrBigRv(); });
+    document.body.appendChild(el);
+  }
+  const u = item.자료수정일 || "";
+  document.getElementById("srBigT").textContent = (window.FEATURE_DETAIL && (item.시설명 || item.화장실명)) || item.구분 || "위치";
+  document.getElementById("srBigA").textContent = (item.주소 || "") + (/^\d{4}-\d{2}/.test(u) ? " · " + u.slice(0,4) + "." + u.slice(5,7) + " 자료" : "");
+  // 길안내: 팝업과 같은 네이버·카카오(·모바일은 티맵)
+  const addr = encodeURIComponent(item.주소 || "");
+  const nav = document.getElementById("srBigNav");
+  nav.style.gridTemplateColumns = isMobile() ? "1fr 1fr 1fr" : "1fr 1fr";
+  nav.innerHTML =
+    `<a href="https://map.naver.com/v5/search/${addr}" target="_blank" style="background:#03C75A;color:#fff;">네이버</a>` +
+    `<a href="https://map.kakao.com/link/search/${addr}" target="_blank" style="background:#FEE500;color:#191919;">카카오</a>` +
+    (isMobile() ? `<a href="tmap://search?name=${addr}" target="_blank" style="background:#4b8fe2;color:#fff;">티맵</a>` : "");
+  document.getElementById("srBigPano").innerHTML = '<div class="sr-big-msg" id="srBigPano_msg">로드뷰 불러오는 중...</div>';
+  el.classList.add("on");
+  requestAnimationFrame(function(){ initRoadview("srBigPano", item.위도, item.경도, item.구분); });
+}
+
+function closeSrBigRv(){
+  const el = document.getElementById("srBigRv");
+  if(!el) return;
+  el.classList.remove("on");
+  const box = document.getElementById("srBigPano");
+  if(box) box.innerHTML = "";      // 닫으면 큰 로드뷰는 내림 (폰 메모리·데이터 아낌)
+}
+
 /* 로드뷰 속 시설 핀 (출장 도구함 화장실과 같은 방식). 건물에 붙어 같이 움직이고, 카메라는 핀 쪽으로.
    작은 로드뷰(목록)는 화살표만, 팝업은 이름표 + 사진 찍힌 곳에서 거리 */
 const SR_PIN_LABEL = {"공중화장실":"화장실","공영주차장":"주차장","민영주차장":"주차장","자동심장충격기":"AED","상습결빙지역":"결빙 구간","교통사고위험지역":"사고 위험"};
@@ -3523,6 +3587,8 @@ function initRoadview(containerId, lat, lng, category){
         } else {
 
           if(msg) msg.style.display = "none";
+
+          if(containerId.indexOf("rv_") === 0) srAddBigBtn(containerId);   // 팝업 로드뷰에만 '크게 보기' 버튼
 
           if(window.FEATURE_DETAIL){ srRvPin(roadview, lat, lng, category, small); roadview.setPanoId(panoId, position); return; }
 
@@ -5933,6 +5999,10 @@ err=>{
 });
 
 window.addEventListener("popstate", function(){
+
+// 로드뷰 크게 보기가 열려 있으면 뒤로가기는 그것만 닫음 (지도는 그대로)
+var __srBig = document.getElementById("srBigRv");
+if(__srBig && __srBig.classList.contains("on")) return;
 
 window._mobileMapHist = false;
 
@@ -8888,6 +8958,7 @@ backdrop-filter:blur(4px);">
   /* 뒤로가기: 열린 팝업만 닫기 (사이트를 떠나지 않게) */
   function shown(id){ var e = document.getElementById(id); return !!(e && getComputedStyle(e).display !== "none"); }
   var LAYERS = [
+    {open: function(){ var e = document.getElementById("srBigRv"); return !!(e && e.classList.contains("on")); }, close: function(){ closeSrBigRv(); }},
     {open: function(){ return !!document.querySelector(".sr-sheet.open"); }, close: function(){ var e = document.querySelector(".sr-sheet.open"); if(e) e.click(); }},
     {open: function(){ return shown("facilityFabMenu"); }, close: function(){ closeFacilityFab(); }},
     {open: function(){ return shown("routePopup"); },      close: function(){ closeRoutePopup(); }},
@@ -8926,8 +8997,8 @@ backdrop-filter:blur(4px);">
     var f = window[name]; if(typeof f !== "function") return;
     window[name] = function(){ var r = f.apply(this, arguments); afterClose(); return r; };
   }
-  ["openRouteSearch", "openAddressSearch", "toggleFacilityFab", "openAdminStats", "openMobileMap", "showMsg", "showLoadingLocation"].forEach(wrapOpen);
-  ["closeRoutePopup", "closeAddressSearch", "closeFacilityFab", "closeAdminPwModal", "closeMobileMap", "closeMsg"].forEach(wrapClose);
+  ["openRouteSearch", "openAddressSearch", "toggleFacilityFab", "openAdminStats", "openMobileMap", "showMsg", "showLoadingLocation", "openSrBigRv"].forEach(wrapOpen);
+  ["closeRoutePopup", "closeAddressSearch", "closeFacilityFab", "closeAdminPwModal", "closeMobileMap", "closeMsg", "closeSrBigRv"].forEach(wrapClose);
   document.addEventListener("click", function(e){
     if(e.target.closest && e.target.closest(".sr-sel-hit")) setTimeout(function(){ if(anyOpen()) ensureGuard(); }, 0);
   }, true);
