@@ -10349,6 +10349,34 @@ def _sr_store_get(name):
         return None
 
 
+# ---- 받은 시각 기록 ----
+# 저장소 파일의 Last-Modified는 덮어써도 처음 올린 날로 남는 일이 있음 → 새로 받고도 '받을 차례'로 보여
+# 재시작할 때마다 다시 받기를 되풀이함 (2026-12-08 새벽 9번). 그래서 받은 시각을 따로 적어 두고 이걸 믿음
+SR_FETCHED_OBJ = "fetched_at.json"
+
+
+def _sr_fetched_get():
+    """→ {파일 이름: 받은 시각}. 없거나 못 읽으면 {}"""
+    got = _sr_store_get(SR_FETCHED_OBJ)
+    if not got:
+        return {}
+    try:
+        d = json.loads(got[0].decode("utf-8"))
+        return {k: float(v) for k, v in d.items()} if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _sr_fetched_set(name, t):
+    """받은 시각 적기. 잘 적었으면 True (이게 있어야 재시작해도 다시 안 받음)"""
+    try:
+        d = _sr_fetched_get()
+        d[name] = max(float(t), d.get(name, 0.0))
+        return _sr_store_put(SR_FETCHED_OBJ, json.dumps(d).encode("utf-8"), "application/json")
+    except Exception:
+        return False
+
+
 # ---- 응답 해석 (exe parse_response 와 같은 방식: JSON/XML 모두, item 목록 자동 탐색) ----
 def _sr_flat(d):
     return {str(k): ("" if v is None else str(v).strip()) for k, v in d.items() if not isinstance(v, (dict, list))}
@@ -10858,6 +10886,7 @@ def _sr_csv_to_df(data):
 
 def _sr_live_load_store():
     """서버 시작 후 처음: 저장소에 보관된 마지막 자료를 읽음"""
+    fetched = _sr_fetched_get()
     for cat, obj in SR_LIVE_OBJ.items():
         got = _sr_store_get(f"{obj}.csv")
         if not got:
@@ -10867,7 +10896,8 @@ def _sr_live_load_store():
         except Exception:
             continue
         if len(df):
-            _SR_LIVE["data"][cat], _SR_LIVE["at"][cat], _SR_LIVE["count"][cat] = df, got[1], len(df)
+            at = max(got[1], fetched.get(f"{obj}.csv", 0.0))
+            _SR_LIVE["data"][cat], _SR_LIVE["at"][cat], _SR_LIVE["count"][cat] = df, at, len(df)
     _SR_LIVE["ver"] += 1
 
 
@@ -10893,7 +10923,7 @@ def _sr_live_refresh(due, old_counts):
                 _SR_LIVE["note"][cat] = f"{len(df):,}건 · " + ", ".join(f"{k} {v:,}" for k, v in stats.items()) + f" · {kept}"
                 _SR_LIVE["ver"] += 1
                 ops_log(f"[자료 갱신] 안전로드 {cat}: {len(df):,}건, {kept}", now=True)
-                _sr_restart_mark(kept == "저장소 보관")
+                _sr_restart_mark(kept == "저장소 보관" and _sr_fetched_set(f"{SR_LIVE_OBJ[cat]}.csv", time.time()))
             except _SrStop as e:
                 _SR_LIVE["note"][cat] = f"중단: {e}"
                 ops_log(f"[자료 갱신] 안전로드 {cat} 중단: {e}", now=True)
@@ -11089,15 +11119,17 @@ def _sr_live_reload_due(due, now):
     if now - _SR_LIVE.get("checked", 0) < 600:
         return
     _SR_LIVE["checked"] = now
+    fetched = _sr_fetched_get()
     for cat in due:
         got = _sr_store_get(f"{SR_LIVE_OBJ[cat]}.csv")
-        if got and got[1] > _SR_LIVE["at"].get(cat, 0) and got[1] >= _sr_week_start(now):
+        at = max(got[1], fetched.get(f"{SR_LIVE_OBJ[cat]}.csv", 0.0)) if got else 0
+        if got and at > _SR_LIVE["at"].get(cat, 0) and at >= _sr_week_start(now):
             try:
                 df = _sr_csv_to_df(got[0])
             except Exception:
                 continue
             if len(df):
-                _SR_LIVE["data"][cat], _SR_LIVE["at"][cat], _SR_LIVE["count"][cat] = df, got[1], len(df)
+                _SR_LIVE["data"][cat], _SR_LIVE["at"][cat], _SR_LIVE["count"][cat] = df, at, len(df)
                 _SR_LIVE["ver"] += 1
 
 
@@ -15950,6 +15982,7 @@ def _trip_toilet_load_store():
             at = parsedate_to_datetime(r.headers.get("Last-Modified", "")).timestamp()
         except Exception:
             at = time.time()
+        at = max(at, _sr_fetched_get().get("trip/toilets_live_v2.csv", 0.0))   # Last-Modified가 안 바뀌는 일 대비
         return (rows, date, at) if rows else None
     except Exception:
         return None
@@ -16082,7 +16115,8 @@ def _trip_toilet_refresh(old):
         _TRIP_TOILET_LIVE.update(rows=rows, date=date, ok_at=time.time(), at=time.time(), note=f"갱신 {len(rows)}건, 새 좌표 {new}건, {kept}", fail=0.0)
         ops_log(f"[자료 갱신] 출장 도구함 화장실: 갱신 {len(rows)}건, 새 좌표 {new}건, {kept}", now=True)
         # 재시작해도 저장소에서 이 자료를 그대로 읽을 수 있을 때만 새벽 자동 재시작 허용
-        _sr_restart_mark(kept == "저장소 보관" and date >= _TRIP_TOILET_CACHE["date"])
+        _sr_restart_mark(kept == "저장소 보관" and date >= _TRIP_TOILET_CACHE["date"]
+                         and _sr_fetched_set("trip/toilets_live_v2.csv", time.time()))
     except Exception as e:
         _TRIP_TOILET_LIVE.update(note=f"갱신 실패: {e}", fail=time.time())   # 실패하면 다음 날 새벽에 다시
         ops_log(f"[자료 갱신] 출장 도구함 화장실 갱신 실패: {e}", now=True)
