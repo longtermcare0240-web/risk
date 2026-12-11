@@ -19786,10 +19786,10 @@ TRIP_TEMPLATES["trip/cards.html"] = r'''{% extends "trip/base.html" %}
 #   - 위치는 저장·기록하지 않음. 환경변수: EV_CHARGER_KEY (없으면 DATA_GO_KR_KEY), TRIP_EV_AUTO=0 이면 자동 받기 끔
 TRIP_EV_URL = "https://apis.data.go.kr/B552584/EvCharger/getChargerInfo"
 TRIP_EV_WEEKDAY = 1                     # 화요일 새벽 (월 → 화). 0=월 … 6=일
-TRIP_EV_ZCODES = ["29", "46", "45", "52", "50"]   # 광주·전남·전북(옛 45/새 52)·제주. 0건인 코드는 그냥 넘어감
+TRIP_EV_ZCODES = ["12", "52", "50"]   # 전남광주통합특별시(12, 2026.7.1.부터. 옛 광주 29·전남 46은 말소)·전북(52)·제주(50)
 TRIP_EV_PAGE = 2000
-TRIP_EV_MAX_TOTAL = 60000               # 한 지역에서 이보다 많으면 지역 코드가 안 먹고 전국이 온 것 → 그 코드는 건너뜀
-TRIP_EV_OBJ = "trip/ev_stations.csv"
+TRIP_EV_MAX_TOTAL = 100000              # 한 지역에서 이보다 많으면 지역 코드가 안 먹고 전국이 온 것 → 그 코드는 건너뜀
+TRIP_EV_OBJ = "trip/ev_stations_v2.csv"    # v2: 전남광주(12) 포함. 이름을 바꿔 배포 직후 새로 받게 함
 TRIP_EV_LOCK_OBJ = "trip/ev_lock.txt"
 TRIP_EV_RADIUS = 10000
 TRIP_EV_LIMIT = 15
