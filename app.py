@@ -11215,6 +11215,7 @@ def _sr_night_loop():
                 # 새 자료가 들어왔으면 지도 전체 자료(/data/all)를 미리 다시 만들어 둠 → 아침 첫 사용자가 기다리지 않게
                 if not _SR_LIVE["busy"] and not _TRIP_TOILET_LIVE["busy"]:
                     _sr_warm_now()
+                    trip_load_pills()        # 복용약 자료도 새벽에 담아 둠 (이미 담겨 있으면 바로 끝남, 약 20MB)
             except Exception as e:
                 print("지도 전체 자료 새벽 준비 실패:", e)
         time.sleep(600)
