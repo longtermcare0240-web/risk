@@ -15523,7 +15523,7 @@ async function renameTeam(){
 # ================================================================================
 # ===============  출장 도구함 모듈 (/trip)  ======================================
 #   - 안전로드 지도앱·매식비 코드와 완전히 분리, /trip 하위 경로로만 동작
-#   - 도구: 1. 최적 동선  2. 집 미리보기  3. 내 근처 화장실  4. 복용약 찾기  5. 큰 글씨 대화  6. 통합판정 낱말카드(빈 화면)
+#   - 도구: 1. 최적 동선  2. 집 미리보기  3. 내 근처 화장실  4. 복용약 찾기  5. 큰 글씨 대화  6. 통합판정 낱말카드(빈 화면)  7. 내 근처 전기차 충전소
 #   - 이름·주민번호·전화번호는 받지 않고, 입력·사진·위치는 저장하지 않음 (DB 안 씀)
 #   - 환경변수: KAKAO_KEY, KAKAO_JS_KEY(기존) / DATA_GO_KR_KEY, SAFEMAP_KEY, OPENAI_API_KEY(추가)
 #   - 데이터 파일: trip_toilets.csv(전국 화장실, 없으면 공중화장실.xlsx), pills.csv(케어내비에서 복사)
@@ -17608,6 +17608,8 @@ function attachSuggest(inp,onPick,onClear){
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12.5h5"/></svg>
 {%- elif name == 'cards' -%}
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="13" height="14" rx="2"/><path d="M8 3h11a2 2 0 0 1 2 2v12"/></svg>
+{%- elif name == 'ev' -%}
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21V5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v16"/><path d="M2.5 21h13"/><path d="m9.5 7-2 3.5h3l-2 3.5"/><path d="M14 10h2a2 2 0 0 1 2 2v4.5a1.5 1.5 0 0 0 3 0V9l-2.5-2.5"/></svg>
 {%- elif name == 'back' -%}
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
 {%- endif -%}
@@ -18633,6 +18635,9 @@ function shortAddr(s){s=String(s||"").trim();const t=s.split(" ");
   <a class="tile pill" href="{{ url_for('trip.pill_page') }}">
     <span class="ico">{{ icon('pill') }}</span>
     <span><div class="t">복용약 찾기</div><div class="d">알약 사진으로 어떤 약인지 확인</div></span></a>
+  <a class="tile ev" href="{{ url_for('trip.ev_page') }}">
+    <span class="ico">{{ icon('ev') }}</span>
+    <span><div class="t">내 근처 전기차 충전소</div><div class="d">지금 비어 있는 충전기가 있는 곳</div></span></a>
 </div>
 <p class="note">이름·주민번호·전화번호는 받지 않고,<br class="mbr"> 입력한 주소·위치·사진은 서버에 저장하지 않아요.<br class="mbr"> 최근 검색 주소만 이 기기에 5개까지 남아요.{% if demo %}<br>지금은 예시 모드라 실제 조회 대신 예시 값이 나와요.{% endif %}</p>
 {% endblock %}
@@ -19755,6 +19760,376 @@ TRIP_TEMPLATES["trip/cards.html"] = r'''{% extends "trip/base.html" %}
   <div style="font-size:18px;font-weight:800">준비 중이에요</div>
   <p class="hint" style="margin-top:8px">통합판정 낱말카드는 곧 열릴 예정이에요.</p>
 </div>
+{% endblock %}
+'''
+
+
+# ---------- 7. 내 근처 전기차 충전소 ----------
+#   - 한국환경공단 전기자동차 충전소 정보 API (getChargerInfo) 를 그때그때 조회 (저장·DB 없음)
+#   - 내 위치 + 동서남북 6km 지점의 시군구 코드를 카카오로 구해, 그 시군구들만 조회 → 반경 10km 안 가까운 15곳
+#   - 같은 시군구는 5분 동안 메모리에 둠 (충전기 상태가 5분 안에서는 같게 보임). 위치는 저장·기록하지 않음
+#   - 환경변수: EV_CHARGER_KEY (없으면 DATA_GO_KR_KEY)
+TRIP_EV_URL = "https://apis.data.go.kr/B552584/EvCharger/getChargerInfo"
+TRIP_EV_RADIUS = 10000
+TRIP_EV_LIMIT = 15
+TRIP_EV_TTL = 300
+TRIP_EV_SLOW_TYPES = {"02", "08"}       # 02 AC완속, 08 DC콤보(완속). 나머지는 급속
+TRIP_EV_STAT = {"1": "통신이상", "2": "충전대기", "3": "충전중", "4": "운영중지", "5": "점검중", "9": "상태미확인"}
+_TRIP_EV_CACHE = {}                    # 시군구 코드 → (받은 시각, 충전소 목록)
+_TRIP_EV_LOCKS = {}
+_TRIP_EV_LOCK = threading.Lock()
+TRIP_DEMO_EV = [
+    {"id": "D1", "name": "예시 충전소 A", "address": "예시 주소", "lat": 35.1410, "lng": 126.7950, "fast_total": 2, "fast_avail": 1,
+     "slow_total": 4, "slow_avail": 3, "broken": 0, "use_time": "24시간 이용가능", "parking_free": True, "limit": False,
+     "limit_detail": "", "busi": "환경부", "call": "", "floor": "", "upd": ""},
+    {"id": "D2", "name": "예시 충전소 B", "address": "예시 주소", "lat": 35.1452, "lng": 126.7890, "fast_total": 0, "fast_avail": 0,
+     "slow_total": 6, "slow_avail": 0, "broken": 1, "use_time": "", "parking_free": False, "limit": True,
+     "limit_detail": "입주민 외 이용 불가", "busi": "예시 사업자", "call": "", "floor": "", "upd": ""},
+]
+
+
+def _trip_ev_key():
+    return os.environ.get("EV_CHARGER_KEY") or os.environ.get("DATA_GO_KR_KEY", "")
+
+
+def _trip_ev_codes(lat, lng):
+    """내 위치와 동서남북 6km 지점의 시군구 코드(5자리). 경계 근처에서도 옆 시군구 충전소가 빠지지 않게"""
+    d = 6000 / 111000
+    dl = 6000 / (111000 * max(0.2, _trip_math.cos(_trip_math.radians(lat))))
+    pts = [(lat, lng), (lat + d, lng), (lat - d, lng), (lat, lng + dl), (lat, lng - dl)]
+
+    def one(p):
+        try:
+            docs = _trip_kakao_local("/geo/coord2regioncode.json", {"x": p[1], "y": p[0]})
+        except Exception:
+            return []
+        return [str(x.get("code") or "")[:5] for x in docs if len(str(x.get("code") or "")) >= 5]
+    codes = []
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        for got in ex.map(one, pts):
+            for c in got:
+                if c not in codes:
+                    codes.append(c)
+    return codes
+
+
+def _trip_ev_fetch(code):
+    """한 시군구의 충전기 목록을 받아 충전소별로 묶음. 실패하면 예외"""
+    key = _trip_ev_key()
+    if not key:
+        raise RuntimeError("EV_CHARGER_KEY 없음")
+    rows, page = [], 1
+    while page <= 3:
+        r = requests.get(TRIP_EV_URL, params={"serviceKey": key, "pageNo": page, "numOfRows": 9999,
+                                              "zscode": code, "dataType": "JSON"}, timeout=15)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        items, total, err = _sr_parse(r.content)
+        if err:
+            raise RuntimeError(err)
+        rows += items
+        if not items or not total or len(rows) >= total:
+            break
+        page += 1
+    st = {}
+    for it in rows:
+        if str(it.get("delYn", "")).upper() == "Y":
+            continue
+        try:
+            lat, lng = float(it.get("lat") or 0), float(it.get("lng") or 0)
+        except ValueError:
+            continue
+        if not lat or not lng:
+            continue
+        sid = it.get("statId") or f"{lat},{lng}"
+        s = st.get(sid)
+        if s is None:
+            s = st[sid] = {"id": sid, "name": it.get("statNm", ""), "address": it.get("addr", ""), "lat": lat, "lng": lng,
+                           "fast_total": 0, "fast_avail": 0, "slow_total": 0, "slow_avail": 0, "broken": 0,
+                           "use_time": it.get("useTime", ""), "parking_free": it.get("parkingFree", "") == "Y",
+                           "limit": it.get("limitYn", "") == "Y", "limit_detail": it.get("limitDetail", ""),
+                           "busi": it.get("busiNm", ""), "call": it.get("busiCall", ""),
+                           "floor": (f"지하 {it.get('floorNum')}층" if it.get("floorType") == "B" and it.get("floorNum") else ""),
+                           "upd": ""}
+        fast = str(it.get("chgerType", "")).zfill(2) not in TRIP_EV_SLOW_TYPES
+        stat = str(it.get("stat", ""))
+        s["fast_total" if fast else "slow_total"] += 1
+        if stat == "2":
+            s["fast_avail" if fast else "slow_avail"] += 1
+        elif stat in ("1", "4", "5"):
+            s["broken"] += 1
+        s["upd"] = max(s["upd"], str(it.get("statUpdDt", "")))
+    return list(st.values())
+
+
+def trip_ev_stations(code):
+    """시군구 충전소 목록 (5분 캐시). 같은 시군구를 여러 명이 동시에 찾아도 한 번만 받음"""
+    with _TRIP_EV_LOCK:
+        lock = _TRIP_EV_LOCKS.setdefault(code, threading.Lock())
+    with lock:
+        got = _TRIP_EV_CACHE.get(code)
+        if got and time.time() - got[0] < TRIP_EV_TTL:
+            return got[1]
+        try:
+            st = _trip_ev_fetch(code)
+        except Exception as e:
+            ops_log(f"전기차 충전소 {code} 조회 실패: {e}", now=True)
+            if got:
+                return got[1]           # 실패하면 지난번 자료라도
+            raise
+        if not st:
+            ops_log(f"전기차 충전소 {code}: 0곳 (시군구 코드가 API와 다를 수 있음)", now=True)
+        _TRIP_EV_CACHE[code] = (time.time(), st)
+        if len(_TRIP_EV_CACHE) > 40:      # 오래된 것부터 버림 (메모리)
+            for k, _ in sorted(_TRIP_EV_CACHE.items(), key=lambda kv: kv[1][0])[:10]:
+                _TRIP_EV_CACHE.pop(k, None)
+        return st
+
+
+@trip_bp.get("/ev", endpoint="ev_page")
+def trip_ev_page():
+    return render_template("trip/ev.html")
+
+
+@trip_bp.get("/api/ev", endpoint="api_ev")
+def trip_api_ev():
+    try:
+        lat, lng = float(request.args["lat"]), float(request.args["lng"])
+    except (KeyError, ValueError):
+        return jsonify(ok=False, message="위치를 가져오지 못했어요.")
+    a = request.args
+    if trip_demo():
+        stations, here = [dict(s) for s in TRIP_DEMO_EV], "광주 광산구 (예시 위치)"
+    else:
+        here_f = None
+        with ThreadPoolExecutor(max_workers=1) as ex0:
+            here_f = ex0.submit(trip_where, lat, lng)
+            codes = _trip_ev_codes(lat, lng)
+            stations, fails = [], 0
+            with ThreadPoolExecutor(max_workers=2) as ex:      # 응답이 커서 동시에 2개까지만 (메모리)
+                futs = [ex.submit(trip_ev_stations, c) for c in codes]
+                for f in futs:
+                    try:
+                        stations += f.result()
+                    except Exception:
+                        fails += 1
+            try:
+                here = here_f.result()
+            except Exception:
+                here = ""
+        if not codes or (fails and fails == len(codes)):
+            return jsonify(ok=False, here=here, message="충전소 정보를 받아오지 못했어요. 잠시 뒤 다시 눌러 주세요.")
+    found, seen = [], set()
+    for s in stations:
+        if s["id"] in seen:
+            continue
+        seen.add(s["id"])
+        d = round(_trip_haversine({"lat": lat, "lng": lng}, s))
+        if d > TRIP_EV_RADIUS:
+            continue
+        if a.get("fast") == "1" and not s["fast_total"]:
+            continue
+        if a.get("free") == "1" and not ((s["fast_avail"] if a.get("fast") == "1" else s["fast_avail"] + s["slow_avail"])):
+            continue
+        if a.get("open") == "1" and s["limit"]:
+            continue
+        t = dict(s, distance=d)
+        u = t.pop("upd", "")
+        t["upd"] = f"{u[8:10]}:{u[10:12]}" if len(u) >= 12 else ""
+        found.append(t)
+    found.sort(key=lambda x: x["distance"])
+    found = found[:TRIP_EV_LIMIT]
+
+    def car(t):
+        if not trip_demo():
+            try:
+                leg = trip_directions({"lat": lat, "lng": lng}, {"lat": t["lat"], "lng": t["lng"]}, timeout=3)
+                return max(1, round(leg["duration"] / 60)), True
+            except Exception:
+                pass
+        return max(1, round(t["distance"] * 1.4 / 400)), False
+    if found:
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            for t, (m, real) in zip(found, ex.map(car, found)):
+                t["car_min"], t["car_real"] = m, real
+    return jsonify(ok=True, items=found, demo=trip_demo(), here=here,
+                   message="" if found else "주변 10km 안에 조건에 맞는 충전소가 없어요.")
+
+
+TRIP_CSS += r'''
+/* 7. 내 근처 전기차 충전소 */
+:root{--ev:#0b7fa6;--ev-bg:#e2f3f9}
+.tile.ev .ico{background:var(--ev-bg);color:var(--ev)}
+.t-home .tiles .tile.ev{grid-column:1/-1}
+.t-ev .btn.main,.t-ev .big .btn.main{background:var(--ev)}
+.t-ev .trow .dl b{color:var(--ev)}
+.t-ev .chip.ok{background:var(--ev-bg);color:var(--ev)}
+.chip.no{background:var(--bad-bg);color:var(--bad)}
+.chip.lim{background:var(--warn-bg);color:var(--warn)}
+'''
+
+
+TRIP_TEMPLATES["trip/ev.html"] = r'''{% extends "trip/base.html" %}
+{% from "trip/_m.html" import src, topbar with context %}
+{% block title %}내 근처 전기차 충전소 · 출장 도구함{% endblock %}
+{% block theme %}t-ev{% endblock %}
+{% block body %}
+{{ topbar('내 근처 전기차 충전소') }}
+<div class="cols"><div class="colA">
+<div class="card">
+  <div class="sec">조건</div>
+  <div class="toggle" style="margin-top:6px" id="conds">
+    <input type="checkbox" id="all" checked><label for="all">전체</label>
+    <input type="checkbox" id="fast"><label for="fast">급속</label>
+    <input type="checkbox" id="free"><label for="free">지금 비어 있음</label>
+    <input type="checkbox" id="open"><label for="open">누구나 이용</label>
+  </div>
+  <button class="btn main" id="find" type="button">지금 위치에서 찾기</button>
+  <div id="msg"></div>
+</div>
+</div><div class="colB">
+<div id="here" class="here" style="display:none"></div>
+<div id="list"></div>
+<p class="hint">반경 10km 안에서 가까운 15곳을 보여줘요.<br>'비어 있음'은 충전대기 중인 충전기 수예요. 몇 분 늦을 수 있어요.{% if demo %}<br>지금은 예시 2곳이에요.{% endif %}</p>
+</div></div>
+<div class="big" id="big"><div class="bbox">
+  <div class="sh"><div style="flex:1;min-width:0"><b id="bigT"></b><small id="bigA"></small></div><button type="button" id="bigX" aria-label="닫기">×</button></div>
+  <div class="bigrv"><div id="bigRv" style="position:absolute;inset:0"></div><div class="mrmsg" id="bigMsg"></div></div>
+  <button class="btn main" type="button" id="bigNav" style="margin-top:12px">길안내</button>
+</div></div>
+<div class="nav" id="nav"><div class="sheet">
+  <div class="sh"><b id="navT"></b><button type="button" id="navX" aria-label="닫기">×</button></div>
+  <p class="hint" style="margin:0 0 10px">쓰는 지도 앱을 고르세요.<br>앱이 없으면 웹으로 열려요.</p>
+  <a id="navKakao" class="navb" target="_blank" rel="noopener"><span style="background:#fee500;color:#191600">K</span>카카오맵</a>
+  <a id="navNaver" class="navb" target="_blank" rel="noopener"><span style="background:#03c75a;color:#fff">N</span>네이버지도</a>
+  <a id="navGoogle" class="navb" target="_blank" rel="noopener"><span style="background:#4285f4;color:#fff">G</span>구글지도</a>
+</div></div>
+{{ src([("충전소·충전기 상태","한국환경공단 전기자동차 충전소 정보"),("차 시간","카카오모빌리티 길찾기"),("내 위치·로드뷰","카카오맵")]) }}
+{% endblock %}
+{% block script %}
+{% if kakao_js_key %}<script src="https://dapi.kakao.com/v2/maps/sdk.js?appkey={{ kakao_js_key }}&autoload=false"></script>{% endif %}
+<script>
+const $=s=>document.querySelector(s);
+const esc=t=>String(t??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const km=m=>m<1000?`${m}m`:`${(m/1000).toFixed(1)}km`;
+const DEMO={{ 'true' if demo else 'false' }};
+const CAR='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h12v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-8l-2.08-5.99zM6.5 16c-.83 0-1.5-.67-1.5-1.5S5.67 13 6.5 13s1.5.67 1.5 1.5S7.33 16 6.5 16zm11 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zM5 11l1.5-4.5h11L19 11H5z"/></svg>';
+function cnt(lbl,a,n){if(!n)return"";return `<span class="chip${a?" ok":" no"}">${lbl} ${a}/${n} 비어 있음</span>`;}
+function search(lat,lng){
+  const q=new URLSearchParams({lat,lng,fast:$("#fast").checked?1:0,free:$("#free").checked?1:0,open:$("#open").checked?1:0});
+  fetch("/trip/api/ev?"+q).then(r=>r.json()).then(r=>{
+    done();
+    if(r.here){$("#here").innerHTML=`<span class="pin"></span><div><small>내 위치</small><b>${esc(r.here)}</b></div>`;$("#here").style.display="";}
+    if(!r.ok||!r.items.length){$("#msg").innerHTML=`<div class="err" style="margin:12px 0 0">${esc(r.message||"찾지 못했어요.")}</div>`;$("#list").innerHTML="";return;}
+    ITEMS=r.items;
+    $("#list").innerHTML=`<div class="card">${r.items.map((t,i)=>`
+      <div class="trow"><div class="sr-rv" data-lat="${t.lat}" data-lng="${t.lng}" data-i="${i}" role="button" title="로드뷰 크게 보기"><div class="sr-rv-pano"></div><div class="sr-rv-msg">로드뷰</div><div class="sr-rv-cover"></div></div>
+        <div class="body"><div class="nm">${esc(t.name||"충전소")}</div><div class="ad">${esc(shortAddr(t.address))}${t.floor?" · "+esc(t.floor):""}</div>
+          <div class="dl"><b>${km(t.distance)}</b>
+            <span class="tm" title="차로">${CAR}${t.car_real?"":"약 "}${t.car_min}분</span>${t.upd?`<span class="tm">${esc(t.upd)} 기준</span>`:""}</div>
+          <div class="chips">${cnt("급속",t.fast_avail,t.fast_total)}${cnt("완속",t.slow_avail,t.slow_total)}
+          ${t.limit?`<span class="chip lim" title="${esc(t.limit_detail)}">이용 제한</span>`:""}${t.parking_free?'<span class="chip">주차 무료</span>':""}
+          ${/24/.test(t.use_time||"")?'<span class="chip">24시간</span>':""}${t.broken?`<span class="chip no">고장·점검 ${t.broken}</span>`:""}</div></div>
+        <button class="btn sm" type="button" data-i="${i}">길안내</button></div>`).join("")}</div>`;
+    $("#list").querySelectorAll("button[data-i]").forEach(b=>b.onclick=()=>openNav(ITEMS[+b.dataset.i]));
+    $("#list").querySelectorAll(".sr-rv").forEach(b=>b.onclick=()=>openBig(ITEMS[+b.dataset.i]));
+    watchRv();
+  }).catch(()=>{done();$("#msg").innerHTML='<div class="err" style="margin:12px 0 0">연결에 실패했어요.</div>';});
+}
+/* 작은 로드뷰: 화장실 화면과 같은 방식 */
+let rvObs=null;
+function initRv(box){
+  const pano=box.querySelector(".sr-rv-pano"),msg=box.querySelector(".sr-rv-msg"),lat=+box.dataset.lat,lng=+box.dataset.lng;
+  if(!(window.kakao&&kakao.maps)){msg.textContent="로드뷰 없음";return;}
+  kakao.maps.load(()=>{
+    try{
+      const cl=new kakao.maps.RoadviewClient(),rv=new kakao.maps.Roadview(pano),pos=new kakao.maps.LatLng(lat,lng);
+      cl.getNearestPanoId(pos,100,id=>{
+        if(id===null){msg.textContent="로드뷰 없음";return;}
+        msg.style.display="none";rv.setPanoId(id,pos);
+        const pin=document.createElement("div");pin.className="rvpin sm";pin.innerHTML="<i></i>";
+        const ov=new kakao.maps.CustomOverlay({position:pos,content:pin,xAnchor:.5,yAnchor:1});
+        kakao.maps.event.addListener(rv,"init",()=>{try{const p=rv.getPosition();if(!p)return;
+          ov.setMap(rv);
+          let vp=null;try{vp=rv.getProjection().viewpointFromCoords(ov.getPosition(),ov.getAltitude());}catch(e){}
+          rv.setViewpoint(vp?{pan:vp.pan,tilt:vp.tilt,zoom:0}:{pan:bearingTo(p,lat,lng),tilt:0,zoom:0});}catch(e){}});
+      });
+    }catch(e){msg.textContent="로드뷰 없음";}
+  });
+}
+function watchRv(){
+  const boxes=document.querySelectorAll("#list .sr-rv");
+  if(rvObs)rvObs.disconnect();
+  if(!("IntersectionObserver" in window)){boxes.forEach(initRv);return;}
+  rvObs=new IntersectionObserver(ents=>ents.forEach(en=>{
+    const b=en.target;
+    if(en.isIntersecting&&b.dataset.loaded!=="1"){b.dataset.loaded="1";initRv(b);}
+    else if(!en.isIntersecting&&b.dataset.loaded==="1"){b.dataset.loaded="0";b.querySelector(".sr-rv-pano").innerHTML="";
+      const m=b.querySelector(".sr-rv-msg");m.style.display="";m.textContent="로드뷰";}
+  }),{rootMargin:"160px 0px"});
+  boxes.forEach(b=>rvObs.observe(b));
+}
+/* 조건: 아무것도 안 고르면 '전체'. 하나라도 고르면 '전체'는 꺼짐 */
+let ITEMS=[];
+const CONDS=["fast","free","open"];
+$("#all").onchange=()=>{if($("#all").checked)CONDS.forEach(id=>$("#"+id).checked=false);else if(!CONDS.some(id=>$("#"+id).checked))$("#all").checked=true;};
+CONDS.forEach(id=>$("#"+id).addEventListener("change",()=>{$("#all").checked=!CONDS.some(c=>$("#"+c).checked);}));
+function openNav(t){
+  const nm=t.name||"충전소",q=encodeURIComponent(nm),addr=encodeURIComponent(t.address||nm);
+  $("#navT").textContent=nm;
+  $("#navKakao").href=`https://map.kakao.com/link/to/${q},${t.lat},${t.lng}`;
+  $("#navNaver").href=`https://map.naver.com/p/search/${addr}`;
+  $("#navGoogle").href=`https://www.google.com/maps/dir/?api=1&destination=${t.lat},${t.lng}&travelmode=driving`;
+  $("#nav").classList.add("on");
+}
+document.addEventListener("click",e=>{if(e.target.id==="nav"||e.target.id==="navX")$("#nav").classList.remove("on");});
+function distM(a1,o1,a2,o2){const R=Math.PI/180,x=Math.sin((a2-a1)*R/2)**2+Math.cos(a1*R)*Math.cos(a2*R)*Math.sin((o2-o1)*R/2)**2;return 12742000*Math.asin(Math.sqrt(x));}
+function bearingTo(p,lat,lng){const R=Math.PI/180,f1=p.getLat()*R,f2=lat*R,dl=(lng-p.getLng())*R;
+  const y=Math.sin(dl)*Math.cos(f2),x=Math.cos(f1)*Math.sin(f2)-Math.sin(f1)*Math.cos(f2)*Math.cos(dl);
+  return ((Math.atan2(y,x)*180/Math.PI)+360)%360;}
+function openBig(t,noHist){
+  $("#bigT").textContent=t.name||"충전소";
+  $("#bigA").textContent=shortAddr(t.address||"")+(t.use_time?` · ${t.use_time}`:"")+(t.limit&&t.limit_detail?` · ${t.limit_detail}`:"");
+  $("#bigNav").onclick=()=>{closeBig(true);openNav(t);};
+  $("#big").classList.add("on");
+  if(!noHist)history.pushState({tripBig:1},"");
+  const msg=$("#bigMsg");msg.style.display="";msg.textContent="로드뷰 불러오는 중";
+  if(!(window.kakao&&kakao.maps)){msg.textContent="로드뷰를 불러오지 못했어요";return;}
+  kakao.maps.load(()=>{
+    const box=$("#bigRv");box.innerHTML="";
+    const rv=new kakao.maps.Roadview(box),cl=new kakao.maps.RoadviewClient(),pos=new kakao.maps.LatLng(t.lat,t.lng);
+    const pin=document.createElement("div");pin.className="rvpin";
+    const ov=new kakao.maps.CustomOverlay({position:pos,content:pin,xAnchor:.5,yAnchor:1});
+    const aim=()=>{try{const p=rv.getPosition();if(!p)return;
+      const d=Math.round(distM(p.getLat(),p.getLng(),t.lat,t.lng));
+      pin.innerHTML=`<b>충전소${d>=10?` · ${d<1000?d+"m":(d/1000).toFixed(1)+"km"}`:""}</b><i></i>`;
+      ov.setMap(rv);
+      let vp=null;try{vp=rv.getProjection().viewpointFromCoords(ov.getPosition(),ov.getAltitude());}catch(e){}
+      rv.setViewpoint(vp?{pan:vp.pan,tilt:vp.tilt,zoom:0}:{pan:bearingTo(p,t.lat,t.lng),tilt:0,zoom:0});
+      msg.style.display="none";}catch(e){}};
+    kakao.maps.event.addListener(rv,"init",aim);
+    (function tryR(rs){
+      if(!rs.length){msg.textContent="이 근처엔 로드뷰 사진이 없어요";return;}
+      cl.getNearestPanoId(pos,rs[0],id=>{if(id===null)return tryR(rs.slice(1));rv.setPanoId(id,pos);});
+    })([100,200]);
+  });
+}
+function closeBig(viaCode){
+  if(!$("#big").classList.contains("on"))return;
+  if(history.state&&history.state.tripBig)history.back();
+  else $("#big").classList.remove("on");
+}
+window.addEventListener("popstate",()=>{$("#big").classList.remove("on");});
+document.addEventListener("click",e=>{if(e.target.id==="big"||e.target.id==="bigX")closeBig();});
+function done(){const b=$("#find");b.disabled=false;b.textContent="지금 위치에서 찾기";}
+$("#find").onclick=()=>{
+  $("#msg").innerHTML="";const b=$("#find");b.disabled=true;b.innerHTML='<span class="spin"></span> 위치 확인 중';
+  if(!navigator.geolocation){ if(DEMO) return search(35.1395,126.7935); done(); $("#msg").innerHTML='<div class="err" style="margin:12px 0 0">위치를 쓸 수 없는 기기예요.</div>'; return;}
+  navigator.geolocation.getCurrentPosition(p=>search(p.coords.latitude,p.coords.longitude),
+    ()=>{ if(DEMO) return search(35.1395,126.7935); done(); $("#msg").innerHTML='<div class="err" style="margin:12px 0 0">위치를 가져오지 못했어요. 위치 권한을 켜주세요.</div>'; },
+    {enableHighAccuracy:true,timeout:10000,maximumAge:60000});
+};
+</script>
 {% endblock %}
 '''
 
