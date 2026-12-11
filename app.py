@@ -13178,6 +13178,8 @@ def ops_log_view():
         _tr = _TRIP_TOILET_LIVE.get("rows")
         _tn = f"{len(_tr):,}건(전국)" if _tr is not None else "아직 안 읽음"
         head.append(f"- 화장실: {trip_toilet_data_date() or '-'} · {_tn} · {_TRIP_TOILET_LIVE.get('note') or ''}")
+        _er = _TRIP_EV.get("rows")
+        head.append(f"- 전기차 충전소: {trip_ev_date() or '-'} · {len(_er) if _er else 0:,}곳 · {_TRIP_EV.get('note') or ''}")
     except Exception as e:
         head.append(f"상태 확인 실패: {e}")
     with _OPS_LOCK:
@@ -18637,7 +18639,7 @@ function shortAddr(s){s=String(s||"").trim();const t=s.split(" ");
     <span><div class="t">복용약 찾기</div><div class="d">알약 사진으로 어떤 약인지 확인</div></span></a>
   <a class="tile ev" href="{{ url_for('trip.ev_page') }}">
     <span class="ico">{{ icon('ev') }}</span>
-    <span><div class="t">내 근처 전기차 충전소</div><div class="d">지금 비어 있는 충전기가 있는 곳</div></span></a>
+    <span><div class="t">내 근처 전기차 충전소</div><div class="d">지금 위치에서 가까운 급속·완속 충전소</div></span></a>
 </div>
 <p class="note">이름·주민번호·전화번호는 받지 않고,<br class="mbr"> 입력한 주소·위치·사진은 서버에 저장하지 않아요.<br class="mbr"> 최근 검색 주소만 이 기기에 5개까지 남아요.{% if demo %}<br>지금은 예시 모드라 실제 조회 대신 예시 값이 나와요.{% endif %}</p>
 {% endblock %}
@@ -19765,26 +19767,33 @@ TRIP_TEMPLATES["trip/cards.html"] = r'''{% extends "trip/base.html" %}
 
 
 # ---------- 7. 내 근처 전기차 충전소 ----------
-#   - 한국환경공단 전기자동차 충전소 정보 API (getChargerInfo) 를 그때그때 조회 (저장·DB 없음)
-#   - 내 위치 + 동서남북 6km 지점의 시군구 코드를 카카오로 구해, 그 시군구들만 조회 → 반경 10km 안 가까운 15곳
-#   - 같은 시군구는 5분 동안 메모리에 둠 (충전기 상태가 5분 안에서는 같게 보임). 위치는 저장·기록하지 않음
-#   - 환경변수: EV_CHARGER_KEY (없으면 DATA_GO_KR_KEY)
+#   - 화장실과 같은 방식: 한국환경공단 충전소 정보(getChargerInfo)를 미리 받아 저장소에 보관 → 찾기는 서버 메모리에서만
+#   - 광주·전남·전북·제주만 (지역 코드로 조회). 한 번도 안 받았으면 바로 받고, 그 뒤로는 매주 화요일 새벽 2~5시 (놓치면 다음 날 새벽)
+#     일요일 새벽 = 출장 도구함 화장실, 월요일 새벽 = 안전로드 자료, 화요일 새벽 = 전기차 충전소 (메모리 겹침 방지)
+#   - 충전기 '지금 비어 있음'은 분 단위로 바뀌어 주 1회 자료로는 맞지 않으므로 안 보여줌 (위치·급속/완속 대수·운영시간·이용 제한)
+#   - 응답을 작은 쪽(2,000건)씩 받아 바로 충전소별로 묶음 → 메모리가 크게 튀지 않음. 받은 뒤 서버 재시작 안 함
+#   - 위치는 저장·기록하지 않음. 환경변수: EV_CHARGER_KEY (없으면 DATA_GO_KR_KEY), TRIP_EV_AUTO=0 이면 자동 받기 끔
 TRIP_EV_URL = "https://apis.data.go.kr/B552584/EvCharger/getChargerInfo"
+TRIP_EV_WEEKDAY = 1                     # 화요일 새벽 (월 → 화). 0=월 … 6=일
+TRIP_EV_ZCODES = ["29", "46", "45", "52", "50"]   # 광주·전남·전북(옛 45/새 52)·제주. 0건인 코드는 그냥 넘어감
+TRIP_EV_PAGE = 2000
+TRIP_EV_MAX_TOTAL = 60000               # 한 지역에서 이보다 많으면 지역 코드가 안 먹고 전국이 온 것 → 그 코드는 건너뜀
+TRIP_EV_OBJ = "trip/ev_stations.csv"
+TRIP_EV_LOCK_OBJ = "trip/ev_lock.txt"
 TRIP_EV_RADIUS = 10000
 TRIP_EV_LIMIT = 15
-TRIP_EV_TTL = 300
 TRIP_EV_SLOW_TYPES = {"02", "08"}       # 02 AC완속, 08 DC콤보(완속). 나머지는 급속
-TRIP_EV_STAT = {"1": "통신이상", "2": "충전대기", "3": "충전중", "4": "운영중지", "5": "점검중", "9": "상태미확인"}
-_TRIP_EV_CACHE = {}                    # 시군구 코드 → (받은 시각, 충전소 목록)
-_TRIP_EV_LOCKS = {}
+TRIP_EV_COLS = ["id", "name", "address", "lat", "lng", "fast_total", "slow_total", "use_time", "parking_free",
+                "limit", "limit_detail", "busi", "call", "floor"]
+_TRIP_EV = {"rows": None, "at": 0.0, "busy": False, "fail": 0.0, "tried": False, "checked": 0.0, "note": ""}
 _TRIP_EV_LOCK = threading.Lock()
 TRIP_DEMO_EV = [
-    {"id": "D1", "name": "예시 충전소 A", "address": "예시 주소", "lat": 35.1410, "lng": 126.7950, "fast_total": 2, "fast_avail": 1,
-     "slow_total": 4, "slow_avail": 3, "broken": 0, "use_time": "24시간 이용가능", "parking_free": True, "limit": False,
-     "limit_detail": "", "busi": "환경부", "call": "", "floor": "", "upd": ""},
-    {"id": "D2", "name": "예시 충전소 B", "address": "예시 주소", "lat": 35.1452, "lng": 126.7890, "fast_total": 0, "fast_avail": 0,
-     "slow_total": 6, "slow_avail": 0, "broken": 1, "use_time": "", "parking_free": False, "limit": True,
-     "limit_detail": "입주민 외 이용 불가", "busi": "예시 사업자", "call": "", "floor": "", "upd": ""},
+    {"id": "D1", "name": "예시 충전소 A", "address": "예시 주소", "lat": 35.1410, "lng": 126.7950, "fast_total": 2,
+     "slow_total": 4, "use_time": "24시간 이용가능", "parking_free": True, "limit": False, "limit_detail": "",
+     "busi": "환경부", "call": "", "floor": ""},
+    {"id": "D2", "name": "예시 충전소 B", "address": "예시 주소", "lat": 35.1452, "lng": 126.7890, "fast_total": 0,
+     "slow_total": 6, "use_time": "", "parking_free": False, "limit": True, "limit_detail": "입주민 외 이용 불가",
+     "busi": "예시 사업자", "call": "", "floor": ""},
 ]
 
 
@@ -19792,103 +19801,199 @@ def _trip_ev_key():
     return os.environ.get("EV_CHARGER_KEY") or os.environ.get("DATA_GO_KR_KEY", "")
 
 
-def _trip_ev_codes(lat, lng):
-    """내 위치와 동서남북 6km 지점의 시군구 코드(5자리). 경계 근처에서도 옆 시군구 충전소가 빠지지 않게"""
-    d = 6000 / 111000
-    dl = 6000 / (111000 * max(0.2, _trip_math.cos(_trip_math.radians(lat))))
-    pts = [(lat, lng), (lat + d, lng), (lat - d, lng), (lat, lng + dl), (lat, lng - dl)]
+def _trip_ev_add(st, it):
+    """충전기 한 대 → 충전소별로 묶기"""
+    if str(it.get("delYn", "")).upper() == "Y":
+        return
+    try:
+        lat, lng = float(it.get("lat") or 0), float(it.get("lng") or 0)
+    except ValueError:
+        return
+    if not lat or not lng:
+        return
+    sid = it.get("statId") or f"{lat:.5f},{lng:.5f}"
+    s = st.get(sid)
+    if s is None:
+        s = st[sid] = {"id": sid, "name": it.get("statNm", ""), "address": it.get("addr", ""), "lat": lat, "lng": lng,
+                       "fast_total": 0, "slow_total": 0, "use_time": it.get("useTime", ""),
+                       "parking_free": it.get("parkingFree", "") == "Y", "limit": it.get("limitYn", "") == "Y",
+                       "limit_detail": it.get("limitDetail", ""), "busi": it.get("busiNm", ""), "call": it.get("busiCall", ""),
+                       "floor": (f"지하 {it.get('floorNum')}층" if it.get("floorType") == "B" and it.get("floorNum") else "")}
+    fast = str(it.get("chgerType", "")).zfill(2) not in TRIP_EV_SLOW_TYPES
+    s["fast_total" if fast else "slow_total"] += 1
 
-    def one(p):
-        try:
-            docs = _trip_kakao_local("/geo/coord2regioncode.json", {"x": p[1], "y": p[0]})
-        except Exception:
-            return []
-        return [str(x.get("code") or "")[:5] for x in docs if len(str(x.get("code") or "")) >= 5]
-    codes = []
-    with ThreadPoolExecutor(max_workers=5) as ex:
-        for got in ex.map(one, pts):
-            for c in got:
-                if c not in codes:
-                    codes.append(c)
-    return codes
 
-
-def _trip_ev_fetch(code):
-    """한 시군구의 충전기 목록을 받아 충전소별로 묶음. 실패하면 예외"""
+def _trip_ev_collect():
     key = _trip_ev_key()
     if not key:
         raise RuntimeError("EV_CHARGER_KEY 없음")
-    rows, page = [], 1
-    while page <= 3:
-        r = requests.get(TRIP_EV_URL, params={"serviceKey": key, "pageNo": page, "numOfRows": 9999,
-                                              "zscode": code, "dataType": "JSON"}, timeout=15)
-        if r.status_code != 200:
-            raise RuntimeError(f"HTTP {r.status_code}")
-        items, total, err = _sr_parse(r.content)
-        if err:
-            raise RuntimeError(err)
-        rows += items
-        if not items or not total or len(rows) >= total:
-            break
-        page += 1
     st = {}
-    for it in rows:
-        if str(it.get("delYn", "")).upper() == "Y":
-            continue
-        try:
-            lat, lng = float(it.get("lat") or 0), float(it.get("lng") or 0)
-        except ValueError:
-            continue
-        if not lat or not lng:
-            continue
-        sid = it.get("statId") or f"{lat},{lng}"
-        s = st.get(sid)
-        if s is None:
-            s = st[sid] = {"id": sid, "name": it.get("statNm", ""), "address": it.get("addr", ""), "lat": lat, "lng": lng,
-                           "fast_total": 0, "fast_avail": 0, "slow_total": 0, "slow_avail": 0, "broken": 0,
-                           "use_time": it.get("useTime", ""), "parking_free": it.get("parkingFree", "") == "Y",
-                           "limit": it.get("limitYn", "") == "Y", "limit_detail": it.get("limitDetail", ""),
-                           "busi": it.get("busiNm", ""), "call": it.get("busiCall", ""),
-                           "floor": (f"지하 {it.get('floorNum')}층" if it.get("floorType") == "B" and it.get("floorNum") else ""),
-                           "upd": ""}
-        fast = str(it.get("chgerType", "")).zfill(2) not in TRIP_EV_SLOW_TYPES
-        stat = str(it.get("stat", ""))
-        s["fast_total" if fast else "slow_total"] += 1
-        if stat == "2":
-            s["fast_avail" if fast else "slow_avail"] += 1
-        elif stat in ("1", "4", "5"):
-            s["broken"] += 1
-        s["upd"] = max(s["upd"], str(it.get("statUpdDt", "")))
+    for z in TRIP_EV_ZCODES:
+        page, got, total = 1, 0, None
+        while True:
+            r = requests.get(TRIP_EV_URL, params={"serviceKey": key, "pageNo": page, "numOfRows": TRIP_EV_PAGE,
+                                                  "zcode": z, "dataType": "JSON"}, timeout=60)
+            if r.status_code != 200:
+                raise RuntimeError(f"지역 {z} HTTP {r.status_code}")
+            items, total_now, err = _sr_parse(r.content)
+            del r
+            if err:
+                raise RuntimeError(f"지역 {z} {err}")
+            if total is None:
+                total = total_now or 0
+                if total > TRIP_EV_MAX_TOTAL:
+                    ops_log(f"전기차 충전소 지역 {z}: {total:,}건이라 건너뜀 (지역 코드가 안 먹는 듯)", now=True)
+                    break
+            for it in items:
+                _trip_ev_add(st, it)
+            got += len(items)
+            del items
+            _TRIP_EV["note"] = f"받는 중 (지역 {z} · {got:,}/{total:,})"
+            if got >= total or page >= 40 or not got:
+                break
+            page += 1
+            time.sleep(0.2)
+        ops_log(f"전기차 충전소 지역 {z}: 충전기 {got:,}대", now=True)
     return list(st.values())
 
 
-def trip_ev_stations(code):
-    """시군구 충전소 목록 (5분 캐시). 같은 시군구를 여러 명이 동시에 찾아도 한 번만 받음"""
-    with _TRIP_EV_LOCK:
-        lock = _TRIP_EV_LOCKS.setdefault(code, threading.Lock())
-    with lock:
-        got = _TRIP_EV_CACHE.get(code)
-        if got and time.time() - got[0] < TRIP_EV_TTL:
-            return got[1]
+def _trip_ev_to_csv(rows):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(TRIP_EV_COLS)
+    for s in rows:
+        w.writerow([("1" if s[c] else "") if c in ("parking_free", "limit") else s[c] for c in TRIP_EV_COLS])
+    return buf.getvalue().encode("utf-8")
+
+
+def _trip_ev_from_csv(data):
+    out = []
+    for r in csv.DictReader(io.StringIO(data.decode("utf-8"))):
         try:
-            st = _trip_ev_fetch(code)
+            out.append({"id": r["id"], "name": r["name"], "address": r["address"], "lat": float(r["lat"]),
+                        "lng": float(r["lng"]), "fast_total": int(r["fast_total"] or 0),
+                        "slow_total": int(r["slow_total"] or 0), "use_time": r["use_time"],
+                        "parking_free": r["parking_free"] == "1", "limit": r["limit"] == "1",
+                        "limit_detail": r["limit_detail"], "busi": r["busi"], "call": r["call"], "floor": r["floor"]})
+        except (KeyError, ValueError):
+            continue
+    return out
+
+
+def _trip_ev_load_store():
+    """저장소에 보관된 충전소 자료 → (목록, 받은 시각) 또는 None"""
+    got = _sr_store_get(TRIP_EV_OBJ)
+    if not got:
+        return None
+    rows = _trip_ev_from_csv(got[0])
+    at = _sr_fetched_get().get(TRIP_EV_OBJ, 0.0) or got[1]
+    return (rows, at) if rows else None
+
+
+def _trip_ev_refresh():
+    ops_log("전기차 충전소 자료 받기 시작", now=True)
+    try:
+        rows = _trip_ev_collect()
+        old = len(_TRIP_EV["rows"] or [])
+        if not rows:
+            raise RuntimeError("받은 충전소 없음")
+        if old and len(rows) < old * 0.5:
+            raise RuntimeError(f"받은 건수가 너무 적음 ({len(rows):,} / 기존 {old:,})")
+        try:
+            kept = "저장소 보관" if (_sr_store_put(TRIP_EV_OBJ, _trip_ev_to_csv(rows), "text/csv")
+                                and _sr_fetched_set(TRIP_EV_OBJ, time.time())) else "저장소 보관 실패"
         except Exception as e:
-            ops_log(f"전기차 충전소 {code} 조회 실패: {e}", now=True)
+            kept = f"저장소 보관 실패 {e}"
+        _TRIP_EV.update(rows=rows, at=time.time(), fail=0.0, note=f"{len(rows):,}곳 · {kept}")
+        ops_log(f"[자료 갱신] 전기차 충전소: {len(rows):,}곳, {kept}", now=True)
+    except Exception as e:
+        _TRIP_EV.update(fail=time.time(), note=f"갱신 실패: {e}")
+        ops_log(f"[자료 갱신] 전기차 충전소 갱신 실패: {e}", now=True)
+    finally:
+        _TRIP_EV["busy"] = False
+        try:
+            _sr_store_put(TRIP_EV_LOCK_OBJ, b"0", "text/plain")
+        except Exception:
+            pass
+
+
+def trip_ev_load():
+    """충전소 목록. 처음이면 저장소에서 읽고, 받을 차례면 뒤에서 새로 받음 (기다리지 않음)"""
+    if trip_demo():
+        return TRIP_DEMO_EV
+    with _TRIP_EV_LOCK:
+        now = time.time()
+        if not _TRIP_EV["tried"]:
+            _TRIP_EV["tried"] = True
+            _TRIP_EV["checked"] = now
+            try:
+                got = _trip_ev_load_store()
+            except Exception:
+                got = None
             if got:
-                return got[1]           # 실패하면 지난번 자료라도
-            raise
-        if not st:
-            ops_log(f"전기차 충전소 {code}: 0곳 (시군구 코드가 API와 다를 수 있음)", now=True)
-        _TRIP_EV_CACHE[code] = (time.time(), st)
-        if len(_TRIP_EV_CACHE) > 40:      # 오래된 것부터 버림 (메모리)
-            for k, _ in sorted(_TRIP_EV_CACHE.items(), key=lambda kv: kv[1][0])[:10]:
-                _TRIP_EV_CACHE.pop(k, None)
-        return st
+                _TRIP_EV.update(rows=got[0], at=got[1])
+        if _TRIP_EV["busy"] or os.environ.get("TRIP_EV_AUTO", "1") == "0" or not _trip_ev_key():
+            return _TRIP_EV["rows"]
+        at = _TRIP_EV["at"]
+        if not at:
+            due = now - _TRIP_EV["fail"] > 3600                  # 한 번도 못 받았으면 바로 (실패했으면 1시간 뒤 다시)
+        else:
+            due = _sr_is_night() and _sr_weekly_due(at, _TRIP_EV["fail"], now, TRIP_EV_WEEKDAY)
+        if due and now - _TRIP_EV["checked"] > 600:              # 다른 서버 프로세스가 이미 받아 뒀으면 그걸 씀
+            _TRIP_EV["checked"] = now
+            try:
+                got = _trip_ev_load_store()
+            except Exception:
+                got = None
+            if got and got[1] > at:
+                _TRIP_EV.update(rows=got[0], at=got[1])
+                due = got[1] < _sr_week_start(now, TRIP_EV_WEEKDAY)
+        if due and (_SR_LIVE["busy"] or _TRIP_TOILET_LIVE["busy"]):
+            due = False                                          # 다른 자료를 받는 중이면 끝난 뒤에
+        if due:
+            try:
+                lk = _sr_store_get(TRIP_EV_LOCK_OBJ)
+                if lk and now - float(lk[0].decode() or 0) < 20 * 60:
+                    due = False                                  # 다른 서버 프로세스가 받는 중
+            except Exception:
+                pass
+        if due:
+            _TRIP_EV["busy"] = True
+            _TRIP_EV["note"] = "받기 시작"
+            try:
+                _sr_store_put(TRIP_EV_LOCK_OBJ, str(now).encode(), "text/plain")
+            except Exception:
+                pass
+            threading.Thread(target=_trip_ev_refresh, daemon=True).start()
+        return _TRIP_EV["rows"]
+
+
+def trip_ev_date():
+    return datetime.fromtimestamp(_TRIP_EV["at"], KST).strftime("%Y-%m-%d") if _TRIP_EV["at"] else ""
+
+
+def _trip_ev_loop():
+    """10분마다 확인: 처음이면 바로, 그 뒤로는 화요일 새벽에 받음 (아무도 안 들어와도)"""
+    time.sleep(400 + (os.getpid() % 10) * 30)
+    while True:
+        try:
+            trip_ev_load()
+        except Exception as e:
+            print("전기차 충전소 자료 확인 실패:", e)
+        time.sleep(600)
+
+
+if os.environ.get("TRIP_EV_AUTO", "1") != "0":
+    threading.Thread(target=_trip_ev_loop, daemon=True).start()
 
 
 @trip_bp.get("/ev", endpoint="ev_page")
 def trip_ev_page():
-    return render_template("trip/ev.html")
+    try:
+        trip_ev_load()
+    except Exception:
+        pass
+    return render_template("trip/ev.html", ev_date="" if trip_demo() else trip_ev_date())
 
 
 @trip_bp.get("/api/ev", endpoint="api_ev")
@@ -19897,46 +20002,25 @@ def trip_api_ev():
         lat, lng = float(request.args["lat"]), float(request.args["lng"])
     except (KeyError, ValueError):
         return jsonify(ok=False, message="위치를 가져오지 못했어요.")
+    rows = trip_ev_load()
+    if not rows:
+        msg = ("충전소 자료를 처음 받는 중이에요. 몇 분 뒤 다시 눌러 주세요." if _TRIP_EV["busy"]
+               else "충전소 자료가 아직 없어요. 관리자에게 알려주세요.")
+        return jsonify(ok=False, message=msg)
     a = request.args
-    if trip_demo():
-        stations, here = [dict(s) for s in TRIP_DEMO_EV], "광주 광산구 (예시 위치)"
-    else:
-        here_f = None
-        with ThreadPoolExecutor(max_workers=1) as ex0:
-            here_f = ex0.submit(trip_where, lat, lng)
-            codes = _trip_ev_codes(lat, lng)
-            stations, fails = [], 0
-            with ThreadPoolExecutor(max_workers=2) as ex:      # 응답이 커서 동시에 2개까지만 (메모리)
-                futs = [ex.submit(trip_ev_stations, c) for c in codes]
-                for f in futs:
-                    try:
-                        stations += f.result()
-                    except Exception:
-                        fails += 1
-            try:
-                here = here_f.result()
-            except Exception:
-                here = ""
-        if not codes or (fails and fails == len(codes)):
-            return jsonify(ok=False, here=here, message="충전소 정보를 받아오지 못했어요. 잠시 뒤 다시 눌러 주세요.")
-    found, seen = [], set()
-    for s in stations:
-        if s["id"] in seen:
-            continue
-        seen.add(s["id"])
-        d = round(_trip_haversine({"lat": lat, "lng": lng}, s))
-        if d > TRIP_EV_RADIUS:
+    dlat = TRIP_EV_RADIUS / 111000
+    dlng = TRIP_EV_RADIUS / (111000 * max(0.2, _trip_math.cos(_trip_math.radians(lat))))
+    found = []
+    for s in rows:
+        if abs(s["lat"] - lat) > dlat or abs(s["lng"] - lng) > dlng:
             continue
         if a.get("fast") == "1" and not s["fast_total"]:
             continue
-        if a.get("free") == "1" and not ((s["fast_avail"] if a.get("fast") == "1" else s["fast_avail"] + s["slow_avail"])):
-            continue
         if a.get("open") == "1" and s["limit"]:
             continue
-        t = dict(s, distance=d)
-        u = t.pop("upd", "")
-        t["upd"] = f"{u[8:10]}:{u[10:12]}" if len(u) >= 12 else ""
-        found.append(t)
+        d = round(_trip_haversine({"lat": lat, "lng": lng}, s))
+        if d <= TRIP_EV_RADIUS:
+            found.append(dict(s, distance=d))
     found.sort(key=lambda x: x["distance"])
     found = found[:TRIP_EV_LIMIT]
 
@@ -19948,11 +20032,18 @@ def trip_api_ev():
             except Exception:
                 pass
         return max(1, round(t["distance"] * 1.4 / 400)), False
-    if found:
-        with ThreadPoolExecutor(max_workers=16) as ex:
+    here = "광주 광산구 (예시 위치)" if trip_demo() else ""
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        here_f = None if trip_demo() else ex.submit(trip_where, lat, lng)
+        if found:
             for t, (m, real) in zip(found, ex.map(car, found)):
                 t["car_min"], t["car_real"] = m, real
-    return jsonify(ok=True, items=found, demo=trip_demo(), here=here,
+        if here_f is not None:
+            try:
+                here = here_f.result()
+            except Exception:
+                here = ""
+    return jsonify(ok=True, items=found, demo=trip_demo(), here=here, date="" if trip_demo() else trip_ev_date(),
                    message="" if found else "주변 10km 안에 조건에 맞는 충전소가 없어요.")
 
 
@@ -19981,7 +20072,6 @@ TRIP_TEMPLATES["trip/ev.html"] = r'''{% extends "trip/base.html" %}
   <div class="toggle" style="margin-top:6px" id="conds">
     <input type="checkbox" id="all" checked><label for="all">전체</label>
     <input type="checkbox" id="fast"><label for="fast">급속</label>
-    <input type="checkbox" id="free"><label for="free">지금 비어 있음</label>
     <input type="checkbox" id="open"><label for="open">누구나 이용</label>
   </div>
   <button class="btn main" id="find" type="button">지금 위치에서 찾기</button>
@@ -19990,7 +20080,7 @@ TRIP_TEMPLATES["trip/ev.html"] = r'''{% extends "trip/base.html" %}
 </div><div class="colB">
 <div id="here" class="here" style="display:none"></div>
 <div id="list"></div>
-<p class="hint">반경 10km 안에서 가까운 15곳을 보여줘요.<br>'비어 있음'은 충전대기 중인 충전기 수예요. 몇 분 늦을 수 있어요.{% if demo %}<br>지금은 예시 2곳이에요.{% endif %}</p>
+<p class="hint">반경 10km 안에서 가까운 15곳을 보여줘요.<br>지금 충전 중인지는 나오지 않아요.{% if demo %}<br>지금은 예시 2곳이에요.{% endif %}<span id="edate">{% if ev_date %}<br>한국환경공단 충전소 자료 · {{ ev_date }} 갱신{% endif %}</span></p>
 </div></div>
 <div class="big" id="big"><div class="bbox">
   <div class="sh"><div style="flex:1;min-width:0"><b id="bigT"></b><small id="bigA"></small></div><button type="button" id="bigX" aria-label="닫기">×</button></div>
@@ -20004,7 +20094,7 @@ TRIP_TEMPLATES["trip/ev.html"] = r'''{% extends "trip/base.html" %}
   <a id="navNaver" class="navb" target="_blank" rel="noopener"><span style="background:#03c75a;color:#fff">N</span>네이버지도</a>
   <a id="navGoogle" class="navb" target="_blank" rel="noopener"><span style="background:#4285f4;color:#fff">G</span>구글지도</a>
 </div></div>
-{{ src([("충전소·충전기 상태","한국환경공단 전기자동차 충전소 정보"),("차 시간","카카오모빌리티 길찾기"),("내 위치·로드뷰","카카오맵")]) }}
+{{ src([("충전소","한국환경공단 전기자동차 충전소 정보 (매주 화요일 갱신)"),("차 시간","카카오모빌리티 길찾기"),("내 위치·로드뷰","카카오맵")]) }}
 {% endblock %}
 {% block script %}
 {% if kakao_js_key %}<script src="https://dapi.kakao.com/v2/maps/sdk.js?appkey={{ kakao_js_key }}&autoload=false"></script>{% endif %}
@@ -20014,22 +20104,23 @@ const esc=t=>String(t??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&g
 const km=m=>m<1000?`${m}m`:`${(m/1000).toFixed(1)}km`;
 const DEMO={{ 'true' if demo else 'false' }};
 const CAR='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h12v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-8l-2.08-5.99zM6.5 16c-.83 0-1.5-.67-1.5-1.5S5.67 13 6.5 13s1.5.67 1.5 1.5S7.33 16 6.5 16zm11 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zM5 11l1.5-4.5h11L19 11H5z"/></svg>';
-function cnt(lbl,a,n){if(!n)return"";return `<span class="chip${a?" ok":" no"}">${lbl} ${a}/${n} 비어 있음</span>`;}
+function cnt(lbl,n){if(!n)return"";return `<span class="chip ok">${lbl} ${n}대</span>`;}
 function search(lat,lng){
-  const q=new URLSearchParams({lat,lng,fast:$("#fast").checked?1:0,free:$("#free").checked?1:0,open:$("#open").checked?1:0});
+  const q=new URLSearchParams({lat,lng,fast:$("#fast").checked?1:0,open:$("#open").checked?1:0});
   fetch("/trip/api/ev?"+q).then(r=>r.json()).then(r=>{
     done();
     if(r.here){$("#here").innerHTML=`<span class="pin"></span><div><small>내 위치</small><b>${esc(r.here)}</b></div>`;$("#here").style.display="";}
+    if(r.date)$("#edate").innerHTML="<br>한국환경공단 충전소 자료 · "+esc(r.date)+" 갱신";
     if(!r.ok||!r.items.length){$("#msg").innerHTML=`<div class="err" style="margin:12px 0 0">${esc(r.message||"찾지 못했어요.")}</div>`;$("#list").innerHTML="";return;}
     ITEMS=r.items;
     $("#list").innerHTML=`<div class="card">${r.items.map((t,i)=>`
       <div class="trow"><div class="sr-rv" data-lat="${t.lat}" data-lng="${t.lng}" data-i="${i}" role="button" title="로드뷰 크게 보기"><div class="sr-rv-pano"></div><div class="sr-rv-msg">로드뷰</div><div class="sr-rv-cover"></div></div>
         <div class="body"><div class="nm">${esc(t.name||"충전소")}</div><div class="ad">${esc(shortAddr(t.address))}${t.floor?" · "+esc(t.floor):""}</div>
           <div class="dl"><b>${km(t.distance)}</b>
-            <span class="tm" title="차로">${CAR}${t.car_real?"":"약 "}${t.car_min}분</span>${t.upd?`<span class="tm">${esc(t.upd)} 기준</span>`:""}</div>
-          <div class="chips">${cnt("급속",t.fast_avail,t.fast_total)}${cnt("완속",t.slow_avail,t.slow_total)}
+            <span class="tm" title="차로">${CAR}${t.car_real?"":"약 "}${t.car_min}분</span></div>
+          <div class="chips">${cnt("급속",t.fast_total)}${cnt("완속",t.slow_total)}
           ${t.limit?`<span class="chip lim" title="${esc(t.limit_detail)}">이용 제한</span>`:""}${t.parking_free?'<span class="chip">주차 무료</span>':""}
-          ${/24/.test(t.use_time||"")?'<span class="chip">24시간</span>':""}${t.broken?`<span class="chip no">고장·점검 ${t.broken}</span>`:""}</div></div>
+          ${/24/.test(t.use_time||"")?'<span class="chip">24시간</span>':""}</div></div>
         <button class="btn sm" type="button" data-i="${i}">길안내</button></div>`).join("")}</div>`;
     $("#list").querySelectorAll("button[data-i]").forEach(b=>b.onclick=()=>openNav(ITEMS[+b.dataset.i]));
     $("#list").querySelectorAll(".sr-rv").forEach(b=>b.onclick=()=>openBig(ITEMS[+b.dataset.i]));
@@ -20071,7 +20162,7 @@ function watchRv(){
 }
 /* 조건: 아무것도 안 고르면 '전체'. 하나라도 고르면 '전체'는 꺼짐 */
 let ITEMS=[];
-const CONDS=["fast","free","open"];
+const CONDS=["fast","open"];
 $("#all").onchange=()=>{if($("#all").checked)CONDS.forEach(id=>$("#"+id).checked=false);else if(!CONDS.some(id=>$("#"+id).checked))$("#all").checked=true;};
 CONDS.forEach(id=>$("#"+id).addEventListener("change",()=>{$("#all").checked=!CONDS.some(c=>$("#"+c).checked);}));
 function openNav(t){
