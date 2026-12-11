@@ -13175,7 +13175,9 @@ def ops_log_view():
     try:
         for x in sr_live_status():
             head.append(f"- {x['cat']}: {x['date'] or '-'} · {x['count']:,}건 · {x['note'] or ''}")
-        head.append(f"- 화장실: {_TRIP_TOILET_LIVE.get('note') or ''}")
+        _tr = _TRIP_TOILET_LIVE.get("rows")
+        _tn = f"{len(_tr):,}건(전국)" if _tr is not None else "아직 안 읽음"
+        head.append(f"- 화장실: {trip_toilet_data_date() or '-'} · {_tn} · {_TRIP_TOILET_LIVE.get('note') or ''}")
     except Exception as e:
         head.append(f"상태 확인 실패: {e}")
     with _OPS_LOCK:
@@ -13239,6 +13241,11 @@ def _sr_warm_data_all():
             print("지도 전체 자료 미리 준비 완료")
         except Exception as e:
             print("지도 전체 자료 미리 준비 실패:", e)
+        try:
+            trip_load_pills()            # 출장 도구함 복용약 찾기 자료 (첫 검색 대기 방지)
+            print("복용약 자료 미리 준비 완료")
+        except Exception as e:
+            print("복용약 자료 미리 준비 실패:", e)
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -13246,6 +13253,20 @@ def _sr_warm_now():
     """/data/all 자료를 지금 만들어 둠. 이미 최신이면 그대로 (금방 끝남)"""
     with app.test_request_context("/data/all", headers={"Accept-Encoding": "gzip"}):
         data_all()
+
+
+def _sr_warm_at_boot():
+    """서버가 뜨고 1분 뒤, 첫 요청을 기다리지 않고 미리 만들어 둠 (12-11 아침 첫 요청 11초 대기 방지).
+    새벽 2~5시에는 안 함 → 갱신과 겹치면 메모리가 512MB를 넘을 수 있어서, 그때는 새벽 확인 루프가 갱신 뒤에 만듦"""
+    time.sleep(60)
+    try:
+        if not _sr_is_night():
+            _sr_warm_data_all()      # 첫 요청 때와 같은 일 (이미 시작됐으면 그냥 넘어감)
+    except Exception as e:
+        print("서버 시작 뒤 미리 준비 실패:", e)
+
+
+threading.Thread(target=_sr_warm_at_boot, daemon=True).start()
 
 
 @app.route("/sample-image")
