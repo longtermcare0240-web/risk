@@ -13179,8 +13179,7 @@ def ops_log_view():
         _tr = _TRIP_TOILET_LIVE.get("rows")
         _tn = f"{len(_tr):,}건(전국)" if _tr is not None else "아직 안 읽음"
         head.append(f"- 화장실: {trip_toilet_data_date() or '-'} · {_tn} · {_TRIP_TOILET_LIVE.get('note') or ''}")
-        _er = _TRIP_EV.get("rows")
-        head.append(f"- 전기차 충전소: {trip_ev_date() or '-'} · {len(_er) if _er else 0:,}곳 · {_TRIP_EV.get('note') or ''}")
+        head.append(f"- 전기차 충전소: {trip_ev_date() or '-'} · {_TRIP_EV.get('count') or 0:,}곳(전국) · {_TRIP_EV.get('note') or ''}")
     except Exception as e:
         head.append(f"상태 확인 실패: {e}")
     with _OPS_LOCK:
@@ -19778,25 +19777,30 @@ TRIP_TEMPLATES["trip/cards.html"] = r'''{% extends "trip/base.html" %}
 
 
 # ---------- 7. 내 근처 전기차 충전소 ----------
-#   - 화장실과 같은 방식: 한국환경공단 충전소 정보(getChargerInfo)를 미리 받아 저장소에 보관 → 찾기는 서버 메모리에서만
-#   - 광주·전남·전북·제주만 (지역 코드로 조회). 한 번도 안 받았으면 바로 받고, 그 뒤로는 매주 화요일 새벽 2~5시 (놓치면 다음 날 새벽)
+#   - 화장실과 같은 방식: 한국환경공단 충전소 정보(getChargerInfo)를 미리 받아 저장소에 보관 → 찾기는 서버 안에서만
+#   - 전국 (출장 도구함은 전국 자료). 한 번도 안 받았으면 바로 받고, 그 뒤로는 매주 화요일 새벽 2~5시 (놓치면 다음 날 새벽)
 #     일요일 새벽 = 출장 도구함 화장실, 월요일 새벽 = 안전로드 자료, 화요일 새벽 = 전기차 충전소 (메모리 겹침 방지)
+#   - 전국 충전소는 15만 곳 가까이 돼서 메모리에 올리면 서버가 죽음 → 서버 디스크의 작은 DB 파일(SQLite)에 넣고
+#     찾을 때 내 근처 네모 칸만 꺼내 봄. 받을 때도 충전기 한 대씩 DB에 바로 넣어 메모리가 거의 안 늘어남
 #   - 충전기 '지금 비어 있음'은 분 단위로 바뀌어 주 1회 자료로는 맞지 않으므로 안 보여줌 (위치·급속/완속 대수·운영시간·이용 제한)
-#   - 응답을 작은 쪽(2,000건)씩 받아 바로 충전소별로 묶음 → 메모리가 크게 튀지 않음. 받은 뒤 서버 재시작 안 함
 #   - 위치는 저장·기록하지 않음. 환경변수: EV_CHARGER_KEY (없으면 DATA_GO_KR_KEY), TRIP_EV_AUTO=0 이면 자동 받기 끔
+import sqlite3
+import gzip
+import tempfile
+import glob
 TRIP_EV_URL = "https://apis.data.go.kr/B552584/EvCharger/getChargerInfo"
 TRIP_EV_WEEKDAY = 1                     # 화요일 새벽 (월 → 화). 0=월 … 6=일
-TRIP_EV_ZCODES = ["12", "52", "50"]   # 전남광주통합특별시(12, 2026.7.1.부터. 옛 광주 29·전남 46은 말소)·전북(52)·제주(50)
 TRIP_EV_PAGE = 2000
-TRIP_EV_MAX_TOTAL = 100000              # 한 지역에서 이보다 많으면 지역 코드가 안 먹고 전국이 온 것 → 그 코드는 건너뜀
-TRIP_EV_OBJ = "trip/ev_stations_v2.csv"    # v2: 전남광주(12) 포함. 이름을 바꿔 배포 직후 새로 받게 함
+TRIP_EV_MAX_PAGES = 500                 # 2,000 × 500 = 100만 대까지 (전국 약 50만 대)
+TRIP_EV_OBJ = "trip/ev_stations_v3.csv.gz"   # v3: 전국. 저장소에는 충전소별로 묶은 CSV를 압축해서 보관
 TRIP_EV_LOCK_OBJ = "trip/ev_lock.txt"
+TRIP_EV_DIR = os.path.join(tempfile.gettempdir(), "trip_ev")
 TRIP_EV_RADIUS = 10000
 TRIP_EV_LIMIT = 15
 TRIP_EV_SLOW_TYPES = {"02", "08"}       # 02 AC완속, 08 DC콤보(완속). 나머지는 급속
 TRIP_EV_COLS = ["id", "name", "address", "lat", "lng", "fast_total", "slow_total", "use_time", "parking_free",
-                "limit", "limit_detail", "busi", "call", "floor"]
-_TRIP_EV = {"rows": None, "at": 0.0, "busy": False, "fail": 0.0, "tried": False, "checked": 0.0, "note": ""}
+                "lim", "limit_detail", "busi", "call", "floor"]
+_TRIP_EV = {"db": None, "count": 0, "at": 0.0, "busy": False, "fail": 0.0, "tried": False, "checked": 0.0, "note": ""}
 _TRIP_EV_LOCK = threading.Lock()
 _TRIP_EV_BOOT = time.time()             # 서버가 뜬 직후 3분은 안 받음 (지도·화장실 자료 미리 준비와 겹치지 않게)
 TRIP_DEMO_EV = [
@@ -19813,118 +19817,241 @@ def _trip_ev_key():
     return os.environ.get("EV_CHARGER_KEY") or os.environ.get("DATA_GO_KR_KEY", "")
 
 
-def _trip_ev_add(st, it):
-    """충전기 한 대 → 충전소별로 묶기"""
-    if str(it.get("delYn", "")).upper() == "Y":
-        return
+def _trip_ev_db_create(path):
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA journal_mode=OFF")
+    con.execute("PRAGMA synchronous=OFF")
+    con.execute("CREATE TABLE IF NOT EXISTS st (id TEXT PRIMARY KEY, name TEXT, address TEXT, lat REAL, lng REAL,"
+                " fast_total INTEGER DEFAULT 0, slow_total INTEGER DEFAULT 0, use_time TEXT, parking_free INTEGER,"
+                " lim INTEGER, limit_detail TEXT, busi TEXT, call TEXT, floor TEXT)")
+    return con
+
+
+def _trip_ev_db_finish(con):
+    con.execute("CREATE INDEX IF NOT EXISTS st_lat ON st(lat, lng)")
+    con.commit()
+    n = con.execute("SELECT COUNT(*) FROM st").fetchone()[0]
+    con.close()
+    return n
+
+
+def _trip_ev_db_path(at):
+    os.makedirs(TRIP_EV_DIR, exist_ok=True)
+    return os.path.join(TRIP_EV_DIR, f"ev_{int(at)}.db")
+
+
+def _trip_ev_db_use(path, at, n):
+    """새 DB로 바꾸고, 예전 DB 파일은 지움"""
+    _TRIP_EV.update(db=path, at=at, count=n)
+    for old in glob.glob(os.path.join(TRIP_EV_DIR, "ev_*.db")):
+        if old != path:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+
+
+def _trip_ev_parse(content):
+    """환경공단 응답 → (충전기 목록, 전체 건수, 오류). 모양: {"items":{"item":[...]},"resultCode":"00","totalCount":N}
+    (공용 _sr_parse는 부를 때마다 바로 안 치워지는 찌꺼기를 남겨, 수백 쪽을 받으면 메모리가 계속 늘어남)"""
     try:
-        lat, lng = float(it.get("lat") or 0), float(it.get("lng") or 0)
+        d = json.loads(content)
     except ValueError:
-        return
-    if not lat or not lng:
-        return
-    sid = it.get("statId") or f"{lat:.5f},{lng:.5f}"
-    s = st.get(sid)
-    if s is None:
-        s = st[sid] = {"id": sid, "name": it.get("statNm", ""), "address": it.get("addr", ""), "lat": lat, "lng": lng,
-                       "fast_total": 0, "slow_total": 0, "use_time": it.get("useTime", ""),
-                       "parking_free": it.get("parkingFree", "") == "Y", "limit": it.get("limitYn", "") == "Y",
-                       "limit_detail": it.get("limitDetail", ""), "busi": it.get("busiNm", ""), "call": it.get("busiCall", ""),
-                       "floor": (f"지하 {it.get('floorNum')}층" if it.get("floorType") == "B" and it.get("floorNum") else "")}
-    fast = str(it.get("chgerType", "")).zfill(2) not in TRIP_EV_SLOW_TYPES
-    s["fast_total" if fast else "slow_total"] += 1
+        return _sr_parse(content)          # JSON이 아니면(XML 오류 응답 등) 공용 해석으로
+    if not isinstance(d, dict):
+        return _sr_parse(content)
+    if isinstance(d.get("response"), dict):  # {"response":{"header":..,"body":..}} 모양도 받음
+        hd, body = d["response"].get("header") or {}, d["response"].get("body") or {}
+    else:
+        hd, body = d, d
+    items = body.get("items") or []
+    if isinstance(items, dict):
+        items = items.get("item") or []
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list):
+        return _sr_parse(content)
+    code = str(hd.get("resultCode") or "00").strip()
+    out = [{k: ("" if v is None else str(v).strip()) for k, v in it.items() if not isinstance(v, (dict, list))}
+           for it in items if isinstance(it, dict)]
+    err = None if out or code in ("00", "0", "OK") else f"[{code}] {hd.get('resultMsg') or ''}".strip()
+    return out, _sr_int(body.get("totalCount")), err
 
 
-def _trip_ev_collect():
+def _trip_ev_collect(path):
+    """전국 충전기를 받아 DB에 바로 넣고, 충전소별로 묶음 → 충전소 수"""
     key = _trip_ev_key()
     if not key:
         raise RuntimeError("EV_CHARGER_KEY 없음")
-    st = {}
-    for z in TRIP_EV_ZCODES:
-        page, got, total = 1, 0, None
-        while True:
-            r = requests.get(TRIP_EV_URL, params={"serviceKey": key, "pageNo": page, "numOfRows": TRIP_EV_PAGE,
-                                                  "zcode": z, "dataType": "JSON"}, timeout=60)
-            if r.status_code != 200:
-                raise RuntimeError(f"지역 {z} HTTP {r.status_code}")
-            items, total_now, err = _sr_parse(r.content)
+    con = _trip_ev_db_create(path)
+    con.execute("CREATE TABLE chg (sid TEXT, cid TEXT, fast INTEGER, PRIMARY KEY (sid, cid))")
+    page, got, total = 1, 0, None
+    try:
+        while page <= TRIP_EV_MAX_PAGES:
+            r = None
+            for i in range(3):        # 공공데이터포털이 가끔 늦거나 끊김 → 3번까지
+                try:
+                    r = requests.get(TRIP_EV_URL, params={"serviceKey": key, "pageNo": page, "numOfRows": TRIP_EV_PAGE,
+                                                          "dataType": "JSON"}, timeout=60)
+                    if r.status_code == 200:
+                        break
+                except requests.RequestException:
+                    r = None
+                time.sleep(3 * (i + 1))
+            if r is None or r.status_code != 200:
+                raise RuntimeError(f"{page}쪽 받기 실패 (HTTP {getattr(r, 'status_code', '-')})")
+            items, total_now, err = _trip_ev_parse(r.content)
             head = r.content[:300].decode("utf-8", "replace").replace("\n", " ")
             del r
             if err:
-                raise RuntimeError(f"지역 {z} {err}")
+                raise RuntimeError(f"{page}쪽 {err}")
             if total is None:
                 total = total_now or 0
-                if not items:
-                    ops_log(f"전기차 충전소 지역 {z}: 0건, 응답 앞부분: {head}", now=True)
-                if total > TRIP_EV_MAX_TOTAL:
-                    ops_log(f"전기차 충전소 지역 {z}: {total:,}건이라 건너뜀 (지역 코드가 안 먹는 듯)", now=True)
-                    break
+                ops_log(f"전기차 충전소 전국 충전기 {total:,}대 받기 시작" if items else f"전기차 충전소 0건, 응답 앞부분: {head}", now=True)
             for it in items:
-                _trip_ev_add(st, it)
+                if str(it.get("delYn", "")).upper() == "Y":
+                    continue
+                try:
+                    lat, lng = float(it.get("lat") or 0), float(it.get("lng") or 0)
+                except ValueError:
+                    continue
+                if not (32.8 <= lat <= 38.7 and 124.4 <= lng <= 132.0):     # 대한민국 밖 좌표(0, 뒤바뀜 등)는 버림
+                    continue
+                sid = it.get("statId") or f"{lat:.5f},{lng:.5f}"
+                fast = 0 if str(it.get("chgerType", "")).zfill(2) in TRIP_EV_SLOW_TYPES else 1
+                con.execute("INSERT OR IGNORE INTO chg VALUES (?,?,?)", (sid, it.get("chgerId", "") or str(got), fast))
+                con.execute("INSERT OR IGNORE INTO st (id,name,address,lat,lng,use_time,parking_free,lim,limit_detail,busi,call,floor)"
+                            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (sid, it.get("statNm", ""), it.get("addr", ""), lat, lng, it.get("useTime", ""),
+                             1 if it.get("parkingFree", "") == "Y" else 0, 1 if it.get("limitYn", "") == "Y" else 0,
+                             it.get("limitDetail", ""), it.get("busiNm", ""), it.get("busiCall", ""),
+                             (f"지하 {it.get('floorNum')}층" if it.get("floorType") == "B" and it.get("floorNum") else "")))
             got += len(items)
+            n_items = len(items)
             del items
-            _TRIP_EV["note"] = f"받는 중 (지역 {z} · {got:,}/{total:,})"
-            if got >= total or page >= 40 or not got:
+            _TRIP_EV["note"] = f"받는 중 ({got:,}/{total:,}대)"
+            if page % 50 == 0:
+                con.commit()
+                import gc
+                gc.collect()
+                ops_log(f"진행: 전기차 충전소 {got:,}/{total:,}대")
+            if not n_items or got >= total:
                 break
             page += 1
             time.sleep(0.2)
-        ops_log(f"전기차 충전소 지역 {z}: 충전기 {got:,}대", now=True)
-    return list(st.values())
+        # 충전소마다 급속·완속 대수 (같은 충전기가 두 번 와도 한 번만 셈)
+        con.execute("UPDATE st SET fast_total=(SELECT COUNT(*) FROM chg WHERE chg.sid=st.id AND fast=1),"
+                    " slow_total=(SELECT COUNT(*) FROM chg WHERE chg.sid=st.id AND fast=0)")
+        con.execute("DROP TABLE chg")
+        con.commit()
+        con.execute("VACUUM")
+        ops_log(f"전기차 충전소: 충전기 {got:,}대 받음", now=True)
+        return _trip_ev_db_finish(con)
+    except Exception:
+        con.close()
+        raise
 
 
-def _trip_ev_to_csv(rows):
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(TRIP_EV_COLS)
-    for s in rows:
-        w.writerow([("1" if s[c] else "") if c in ("parking_free", "limit") else s[c] for c in TRIP_EV_COLS])
-    return buf.getvalue().encode("utf-8")
-
-
-def _trip_ev_from_csv(data):
-    out = []
-    for r in csv.DictReader(io.StringIO(data.decode("utf-8"))):
-        try:
-            out.append({"id": r["id"], "name": r["name"], "address": r["address"], "lat": float(r["lat"]),
-                        "lng": float(r["lng"]), "fast_total": int(r["fast_total"] or 0),
-                        "slow_total": int(r["slow_total"] or 0), "use_time": r["use_time"],
-                        "parking_free": r["parking_free"] == "1", "limit": r["limit"] == "1",
-                        "limit_detail": r["limit_detail"], "busi": r["busi"], "call": r["call"], "floor": r["floor"]})
-        except (KeyError, ValueError):
-            continue
-    return out
+def _trip_ev_export(path):
+    """DB → 압축 CSV 임시 파일 (저장소에 올릴 것)"""
+    out = tempfile.NamedTemporaryFile(prefix="ev_", suffix=".csv.gz", dir=TRIP_EV_DIR, delete=False)
+    con = sqlite3.connect(path)
+    try:
+        with gzip.open(out, "wt", encoding="utf-8", newline="") as gz:
+            w = csv.writer(gz)
+            w.writerow(TRIP_EV_COLS)
+            for row in con.execute(f"SELECT {','.join(TRIP_EV_COLS)} FROM st"):
+                w.writerow(row)
+    finally:
+        con.close()
+        out.close()
+    return out.name
 
 
 def _trip_ev_load_store():
-    """저장소에 보관된 충전소 자료 → (목록, 받은 시각) 또는 None"""
+    """저장소에 보관된 전국 충전소 → 이 서버 디스크에 DB로 (이미 있으면 그대로) → (경로, 받은 시각, 충전소 수) 또는 None"""
+    at = _sr_fetched_get().get(TRIP_EV_OBJ, 0.0)
+    if at:
+        path = _trip_ev_db_path(at)
+        if os.path.exists(path):              # 같은 서버의 다른 프로세스가 이미 만들어 둠
+            try:
+                con = sqlite3.connect(path)
+                n = con.execute("SELECT COUNT(*) FROM st").fetchone()[0]
+                con.close()
+                return path, at, n
+            except sqlite3.Error:
+                pass
     got = _sr_store_get(TRIP_EV_OBJ)
     if not got:
         return None
-    rows = _trip_ev_from_csv(got[0])
-    at = _sr_fetched_get().get(TRIP_EV_OBJ, 0.0) or got[1]
-    return (rows, at) if rows else None
+    at = at or got[1]
+    path = _trip_ev_db_path(at)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    con = _trip_ev_db_create(tmp)
+    try:
+        with gzip.open(io.BytesIO(got[0]), "rt", encoding="utf-8", newline="") as gz:
+            del got
+            rd = csv.reader(gz)
+            next(rd, None)
+            batch = []
+            for row in rd:
+                if len(row) != len(TRIP_EV_COLS):
+                    continue
+                batch.append(row)
+                if len(batch) >= 5000:
+                    con.executemany(f"INSERT OR IGNORE INTO st ({','.join(TRIP_EV_COLS)}) VALUES ({','.join('?' * len(TRIP_EV_COLS))})", batch)
+                    batch = []
+            if batch:
+                con.executemany(f"INSERT OR IGNORE INTO st ({','.join(TRIP_EV_COLS)}) VALUES ({','.join('?' * len(TRIP_EV_COLS))})", batch)
+        n = _trip_ev_db_finish(con)
+    except Exception:
+        con.close()
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    return (path, at, n) if n else None
 
 
 def _trip_ev_refresh():
-    ops_log("전기차 충전소 자료 받기 시작", now=True)
+    ops_log("전기차 충전소 자료 받기 시작 (전국)", now=True)
+    at = time.time()
+    path = _trip_ev_db_path(at)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    gz = None
     try:
-        rows = _trip_ev_collect()
-        old = len(_TRIP_EV["rows"] or [])
-        if not rows:
+        n = _trip_ev_collect(tmp)
+        old = _TRIP_EV["count"]
+        if not n:
             raise RuntimeError("받은 충전소 없음")
-        if old and len(rows) < old * 0.5:
-            raise RuntimeError(f"받은 건수가 너무 적음 ({len(rows):,} / 기존 {old:,})")
+        if old and n < old * 0.5:
+            raise RuntimeError(f"받은 건수가 너무 적음 ({n:,} / 기존 {old:,})")
+        os.replace(tmp, path)
+        gz = _trip_ev_export(path)
         try:
-            kept = "저장소 보관" if (_sr_store_put(TRIP_EV_OBJ, _trip_ev_to_csv(rows), "text/csv")
-                                and _sr_fetched_set(TRIP_EV_OBJ, time.time())) else "저장소 보관 실패"
+            with open(gz, "rb") as f:
+                ok = _sr_store_put(TRIP_EV_OBJ, f, "application/gzip")
+            kept = "저장소 보관" if ok and _sr_fetched_set(TRIP_EV_OBJ, at) else "저장소 보관 실패"
         except Exception as e:
             kept = f"저장소 보관 실패 {e}"
-        _TRIP_EV.update(rows=rows, at=time.time(), fail=0.0, note=f"{len(rows):,}곳 · {kept}")
-        ops_log(f"[자료 갱신] 전기차 충전소: {len(rows):,}곳, {kept}", now=True)
+        _trip_ev_db_use(path, at, n)
+        _TRIP_EV.update(fail=0.0, note=f"{n:,}곳 · {kept}")
+        ops_log(f"[자료 갱신] 전기차 충전소: 전국 {n:,}곳, {kept}", now=True)
     except Exception as e:
         _TRIP_EV.update(fail=time.time(), note=f"갱신 실패: {e}")
         ops_log(f"[자료 갱신] 전기차 충전소 갱신 실패: {e}", now=True)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
     finally:
+        if gz:
+            try:
+                os.remove(gz)
+            except OSError:
+                pass
         _TRIP_EV["busy"] = False
         try:
             _sr_store_put(TRIP_EV_LOCK_OBJ, b"0", "text/plain")
@@ -19933,9 +20060,7 @@ def _trip_ev_refresh():
 
 
 def trip_ev_load():
-    """충전소 목록. 처음이면 저장소에서 읽고, 받을 차례면 뒤에서 새로 받음 (기다리지 않음)"""
-    if trip_demo():
-        return TRIP_DEMO_EV
+    """충전소 DB 경로. 처음이면 저장소에서 읽고, 받을 차례면 뒤에서 새로 받음 (기다리지 않음)"""
     with _TRIP_EV_LOCK:
         now = time.time()
         if not _TRIP_EV["tried"]:
@@ -19943,12 +20068,13 @@ def trip_ev_load():
             _TRIP_EV["checked"] = now
             try:
                 got = _trip_ev_load_store()
-            except Exception:
+            except Exception as e:
                 got = None
+                print("전기차 충전소 저장소 읽기 실패:", e)
             if got:
-                _TRIP_EV.update(rows=got[0], at=got[1])
+                _trip_ev_db_use(*got)
         if _TRIP_EV["busy"] or os.environ.get("TRIP_EV_AUTO", "1") == "0" or not _trip_ev_key():
-            return _TRIP_EV["rows"]
+            return _TRIP_EV["db"]
         at = _TRIP_EV["at"]
         if not at:
             due = now - _TRIP_EV["fail"] > 3600                  # 한 번도 못 받았으면 바로 (실패했으면 1시간 뒤 다시)
@@ -19956,19 +20082,20 @@ def trip_ev_load():
             due = _sr_is_night() and _sr_weekly_due(at, _TRIP_EV["fail"], now, TRIP_EV_WEEKDAY)
         if due and now - _TRIP_EV["checked"] > 600:              # 다른 서버 프로세스가 이미 받아 뒀으면 그걸 씀
             _TRIP_EV["checked"] = now
-            try:
-                got = _trip_ev_load_store()
-            except Exception:
-                got = None
-            if got and got[1] > at:
-                _TRIP_EV.update(rows=got[0], at=got[1])
-                due = got[1] < _sr_week_start(now, TRIP_EV_WEEKDAY)
+            if _sr_fetched_get().get(TRIP_EV_OBJ, 0.0) > at:
+                try:
+                    got = _trip_ev_load_store()
+                except Exception:
+                    got = None
+                if got:
+                    _trip_ev_db_use(*got)
+                    due = got[1] < _sr_week_start(now, TRIP_EV_WEEKDAY)
         if due and (_SR_LIVE["busy"] or _TRIP_TOILET_LIVE["busy"] or now - _TRIP_EV_BOOT < 180):
             due = False                                          # 다른 자료를 받는 중이거나 서버가 막 떴으면 나중에
         if due:
             try:
                 lk = _sr_store_get(TRIP_EV_LOCK_OBJ)
-                if lk and now - float(lk[0].decode() or 0) < 20 * 60:
+                if lk and now - float(lk[0].decode() or 0) < 30 * 60:
                     due = False                                  # 다른 서버 프로세스가 받는 중
             except Exception:
                 pass
@@ -19980,11 +20107,34 @@ def trip_ev_load():
             except Exception:
                 pass
             threading.Thread(target=_trip_ev_refresh, daemon=True).start()
-        return _TRIP_EV["rows"]
+        return _TRIP_EV["db"]
 
 
 def trip_ev_date():
     return datetime.fromtimestamp(_TRIP_EV["at"], KST).strftime("%Y-%m-%d") if _TRIP_EV["at"] else ""
+
+
+def trip_ev_near(path, lat, lng, fast=False, open_only=False):
+    """DB에서 내 근처 네모 칸만 꺼내 거리순 15곳"""
+    dlat = TRIP_EV_RADIUS / 111000
+    dlng = TRIP_EV_RADIUS / (111000 * max(0.2, _trip_math.cos(_trip_math.radians(lat))))
+    sql = (f"SELECT {','.join(TRIP_EV_COLS)} FROM st WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?"
+           + (" AND fast_total>0" if fast else "") + (" AND lim=0" if open_only else ""))
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(sql, (lat - dlat, lat + dlat, lng - dlng, lng + dlng)).fetchall()
+    finally:
+        con.close()
+    out = []
+    for r in rows:
+        s = dict(zip(TRIP_EV_COLS, r))
+        s["parking_free"], s["limit"] = bool(s["parking_free"]), bool(s.pop("lim"))
+        d = round(_trip_haversine({"lat": lat, "lng": lng}, s))
+        if d <= TRIP_EV_RADIUS:
+            s["distance"] = d
+            out.append(s)
+    out.sort(key=lambda x: x["distance"])
+    return out[:TRIP_EV_LIMIT]
 
 
 def _trip_ev_loop():
@@ -20004,10 +20154,11 @@ if os.environ.get("TRIP_EV_AUTO", "1") != "0":
 
 @trip_bp.get("/ev", endpoint="ev_page")
 def trip_ev_page():
-    try:
-        trip_ev_load()
-    except Exception:
-        pass
+    if not trip_demo():
+        try:
+            trip_ev_load()
+        except Exception:
+            pass
     return render_template("trip/ev.html", ev_date="" if trip_demo() else trip_ev_date())
 
 
@@ -20017,27 +20168,21 @@ def trip_api_ev():
         lat, lng = float(request.args["lat"]), float(request.args["lng"])
     except (KeyError, ValueError):
         return jsonify(ok=False, message="위치를 가져오지 못했어요.")
-    rows = trip_ev_load()
-    if not rows:
-        msg = ("충전소 자료가 아직 없어요. 관리자에게 알려주세요." if _TRIP_EV["fail"] or not _trip_ev_key()
-               else "충전소 자료를 처음 받는 중이에요. 몇 분 뒤 다시 눌러 주세요.")
-        return jsonify(ok=False, message=msg)
     a = request.args
-    dlat = TRIP_EV_RADIUS / 111000
-    dlng = TRIP_EV_RADIUS / (111000 * max(0.2, _trip_math.cos(_trip_math.radians(lat))))
-    found = []
-    for s in rows:
-        if abs(s["lat"] - lat) > dlat or abs(s["lng"] - lng) > dlng:
-            continue
-        if a.get("fast") == "1" and not s["fast_total"]:
-            continue
-        if a.get("open") == "1" and s["limit"]:
-            continue
-        d = round(_trip_haversine({"lat": lat, "lng": lng}, s))
-        if d <= TRIP_EV_RADIUS:
-            found.append(dict(s, distance=d))
-    found.sort(key=lambda x: x["distance"])
-    found = found[:TRIP_EV_LIMIT]
+    fast, open_only = a.get("fast") == "1", a.get("open") == "1"
+    if trip_demo():
+        found = [dict(s, distance=round(_trip_haversine({"lat": lat, "lng": lng}, s))) for s in TRIP_DEMO_EV
+                 if (not fast or s["fast_total"]) and (not open_only or not s["limit"])]
+    else:
+        path = trip_ev_load()
+        if not path:
+            msg = ("충전소 자료가 아직 없어요. 관리자에게 알려주세요." if _TRIP_EV["fail"] or not _trip_ev_key()
+                   else "충전소 자료를 처음 받는 중이에요. 10~20분 뒤 다시 눌러 주세요.")
+            return jsonify(ok=False, message=msg)
+        try:
+            found = trip_ev_near(path, lat, lng, fast, open_only)
+        except sqlite3.Error:
+            return jsonify(ok=False, message="충전소 자료를 읽지 못했어요. 잠시 뒤 다시 눌러 주세요.")
 
     def car(t):
         if not trip_demo():
