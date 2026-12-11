@@ -13244,8 +13244,16 @@ def _sr_warm_data_all():
         except Exception as e:
             print("지도 전체 자료 미리 준비 실패:", e)
         try:
-            trip_load_pills()            # 출장 도구함 복용약 찾기 자료 (첫 검색 대기 방지)
-            print("복용약 자료 미리 준비 완료")
+            import gc
+            gc.collect()                 # 지도 자료 만들 때 쓴 임시 메모리를 먼저 비우고
+            time.sleep(5)
+            # 복용약 자료 (한 줄씩 읽어 가볍게. 첫 검색 대기 방지). 파일이 커서 512MB를 넘을 것 같으면 미리 읽지 않음
+            mb, size = _sr_mem_mb(), os.path.getsize(TRIP_PILL_FILE) / 1e6
+            if mb + size * 4 > 420:
+                ops_log(f"복용약 미리 읽기 건너뜀: 지금 메모리 {mb}MB, 파일 {size:.0f}MB", now=True)
+            else:
+                trip_load_pills()
+                ops_log(f"복용약 자료 미리 읽음: 파일 {size:.0f}MB, 메모리 {mb}→{_sr_mem_mb()}MB", now=True)
         except Exception as e:
             print("복용약 자료 미리 준비 실패:", e)
     threading.Thread(target=run, daemon=True).start()
@@ -16256,40 +16264,55 @@ def trip_load_pills():
         return _trip_load_pills_build(mtime)
 
 
+# pandas가 빈 값으로 보던 글자들 (예전 pd.read_csv(...).fillna("")와 결과를 같게)
+_TRIP_PILL_NA = {"", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN",
+                 "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a", "nan", "null"}
+
+
+def _trip_pill_rows_iter():
+    """pills.csv를 한 줄씩 읽음 (예전엔 pandas로 통째 읽고 또 통째 바꿔서 메모리가 크게 튀어 서버가 죽었음)"""
+    with open(TRIP_PILL_FILE, encoding="utf-8-sig", newline="") as f:
+        for r in csv.DictReader(f):
+            yield {k: ("" if v is None or v in _TRIP_PILL_NA else v) for k, v in r.items() if k}
+
+
 def _trip_load_pills_build(mtime):
+    import sys as _sys
+    rows = []
     try:
-        pdf = pd.read_csv(TRIP_PILL_FILE, dtype=str).fillna("")
+        for r in _trip_pill_rows_iter():
+            for k in ("ENTP_NAME", "CLASS_NAME", "ETC_OTC_NAME", "FORM_CODE_NAME", "DRUG_SHAPE", "COLOR_CLASS1", "COLOR_CLASS2"):
+                if r.get(k):
+                    r[k] = _sys.intern(r[k])      # 같은 글자(회사·분류·모양·색)는 한 벌만 메모리에
+            name = r.get("ITEM_NAME", "")
+            prints = [p for p in (_trip_pill_norm(r.get("PRINT_FRONT")), _trip_pill_norm(r.get("PRINT_BACK"))) if p]
+            colors = set()
+            for c in (r.get("COLOR_CLASS1", ""), r.get("COLOR_CLASS2", "")):
+                for x in str(c).split(","):
+                    x = x.strip()
+                    if x and x != "옅은":
+                        colors.add(x)
+            rows.append({
+                "seq": r.get("ITEM_SEQ", ""),
+                "name": name,
+                "company": r.get("ENTP_NAME", ""),
+                "cls": r.get("CLASS_NAME", ""),
+                "etc_otc": r.get("ETC_OTC_NAME", ""),
+                "form": r.get("FORM_CODE_NAME", ""),
+                "shape": r.get("DRUG_SHAPE", ""),
+                "color": r.get("COLOR_CLASS1", ""),
+                "print_front": r.get("PRINT_FRONT", ""),
+                "print_back": r.get("PRINT_BACK", ""),
+                "image": r.get("ITEM_IMAGE", ""),
+                "_prints": prints,
+                "_colors": colors,
+                "_capsule": "캡슐" in r.get("FORM_CODE_NAME", ""),
+                "_kind": _trip_pill_form_kind(r.get("FORM_CODE_NAME", "")),
+                "dementia": any(k in name for k in TRIP_PILL_DEMENTIA_KW),
+            })
     except Exception as e:
         _trip_log.exception(e)
         return _TRIP_PILL_CACHE["rows"]
-    rows = []
-    for r in pdf.to_dict("records"):
-        name = r.get("ITEM_NAME", "")
-        prints = [p for p in (_trip_pill_norm(r.get("PRINT_FRONT")), _trip_pill_norm(r.get("PRINT_BACK"))) if p]
-        colors = set()
-        for c in (r.get("COLOR_CLASS1", ""), r.get("COLOR_CLASS2", "")):
-            for x in str(c).split(","):
-                x = x.strip()
-                if x and x != "옅은":
-                    colors.add(x)
-        rows.append({
-            "seq": r.get("ITEM_SEQ", ""),
-            "name": name,
-            "company": r.get("ENTP_NAME", ""),
-            "cls": r.get("CLASS_NAME", ""),
-            "etc_otc": r.get("ETC_OTC_NAME", ""),
-            "form": r.get("FORM_CODE_NAME", ""),
-            "shape": r.get("DRUG_SHAPE", ""),
-            "color": r.get("COLOR_CLASS1", ""),
-            "print_front": r.get("PRINT_FRONT", ""),
-            "print_back": r.get("PRINT_BACK", ""),
-            "image": r.get("ITEM_IMAGE", ""),
-            "_prints": prints,
-            "_colors": colors,
-            "_capsule": "캡슐" in r.get("FORM_CODE_NAME", ""),
-            "_kind": _trip_pill_form_kind(r.get("FORM_CODE_NAME", "")),
-            "dementia": any(k in name for k in TRIP_PILL_DEMENTIA_KW),
-        })
     _TRIP_PILL_CACHE["mtime"] = mtime
     _TRIP_PILL_CACHE["rows"] = rows
     return rows
@@ -19787,6 +19810,7 @@ TRIP_EV_COLS = ["id", "name", "address", "lat", "lng", "fast_total", "slow_total
                 "limit", "limit_detail", "busi", "call", "floor"]
 _TRIP_EV = {"rows": None, "at": 0.0, "busy": False, "fail": 0.0, "tried": False, "checked": 0.0, "note": ""}
 _TRIP_EV_LOCK = threading.Lock()
+_TRIP_EV_BOOT = time.time()             # 서버가 뜬 직후 3분은 안 받음 (지도·화장실 자료 미리 준비와 겹치지 않게)
 TRIP_DEMO_EV = [
     {"id": "D1", "name": "예시 충전소 A", "address": "예시 주소", "lat": 35.1410, "lng": 126.7950, "fast_total": 2,
      "slow_total": 4, "use_time": "24시간 이용가능", "parking_free": True, "limit": False, "limit_detail": "",
@@ -19836,11 +19860,14 @@ def _trip_ev_collect():
             if r.status_code != 200:
                 raise RuntimeError(f"지역 {z} HTTP {r.status_code}")
             items, total_now, err = _sr_parse(r.content)
+            head = r.content[:300].decode("utf-8", "replace").replace("\n", " ")
             del r
             if err:
                 raise RuntimeError(f"지역 {z} {err}")
             if total is None:
                 total = total_now or 0
+                if not items:
+                    ops_log(f"전기차 충전소 지역 {z}: 0건, 응답 앞부분: {head}", now=True)
                 if total > TRIP_EV_MAX_TOTAL:
                     ops_log(f"전기차 충전소 지역 {z}: {total:,}건이라 건너뜀 (지역 코드가 안 먹는 듯)", now=True)
                     break
@@ -19948,8 +19975,8 @@ def trip_ev_load():
             if got and got[1] > at:
                 _TRIP_EV.update(rows=got[0], at=got[1])
                 due = got[1] < _sr_week_start(now, TRIP_EV_WEEKDAY)
-        if due and (_SR_LIVE["busy"] or _TRIP_TOILET_LIVE["busy"]):
-            due = False                                          # 다른 자료를 받는 중이면 끝난 뒤에
+        if due and (_SR_LIVE["busy"] or _TRIP_TOILET_LIVE["busy"] or now - _TRIP_EV_BOOT < 180):
+            due = False                                          # 다른 자료를 받는 중이거나 서버가 막 떴으면 나중에
         if due:
             try:
                 lk = _sr_store_get(TRIP_EV_LOCK_OBJ)
@@ -20004,8 +20031,8 @@ def trip_api_ev():
         return jsonify(ok=False, message="위치를 가져오지 못했어요.")
     rows = trip_ev_load()
     if not rows:
-        msg = ("충전소 자료를 처음 받는 중이에요. 몇 분 뒤 다시 눌러 주세요." if _TRIP_EV["busy"]
-               else "충전소 자료가 아직 없어요. 관리자에게 알려주세요.")
+        msg = ("충전소 자료가 아직 없어요. 관리자에게 알려주세요." if _TRIP_EV["fail"] or not _trip_ev_key()
+               else "충전소 자료를 처음 받는 중이에요. 몇 분 뒤 다시 눌러 주세요.")
         return jsonify(ok=False, message=msg)
     a = request.args
     dlat = TRIP_EV_RADIUS / 111000
