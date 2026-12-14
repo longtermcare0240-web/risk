@@ -11037,6 +11037,8 @@ def _ops_now_doing():
             out.append(f"안전로드 자료 받는 중({_SR_LIVE.get('cur', '')} {_SR_LIVE.get('prog', '')})")
         if _TRIP_TOILET_LIVE.get("busy"):
             out.append("화장실 자료 받는 중")
+        if _TRIP_EV.get("busy"):
+            out.append(f"전기차 충전소 자료 받는 중({_TRIP_EV.get('note', '')})")
     except Exception:
         pass
     for (what, _), t in list(_OPS["doing"].items()):
@@ -11157,6 +11159,8 @@ def _sr_self_restart():
     """gunicorn 밑에서 돌 때만, 이 서버 프로세스를 끝냄 → gunicorn이 곧바로 새로 띄움 (그동안 요청은 잠깐 기다렸다 처리)"""
     if not _SR_RESTART["want"] or _SR_RESTART["block"]:
         return False
+    if _TRIP_EV.get("busy"):
+        return False        # 전기차 충전소를 받는 중이면 끝날 때까지 미룸 (받는 중에 끊기면 처음부터 다시 받음)
     try:
         with open(f"/proc/{os.getppid()}/cmdline", "rb") as f:
             under = b"gunicorn" in f.read()
@@ -20057,6 +20061,7 @@ def _trip_ev_refresh():
             _sr_store_put(TRIP_EV_LOCK_OBJ, b"0", "text/plain")
         except Exception:
             pass
+        _sr_restart_after_refresh()     # 받는 동안 미뤄 둔 자동 재시작이 있으면 지금 함
 
 
 def trip_ev_load():
@@ -20070,10 +20075,16 @@ def trip_ev_load():
                 got = _trip_ev_load_store()
             except Exception as e:
                 got = None
-                print("전기차 충전소 저장소 읽기 실패:", e)
+                ops_log(f"전기차 충전소 저장소 읽기 실패: {e}", now=True)
             if got:
                 _trip_ev_db_use(*got)
-        if _TRIP_EV["busy"] or os.environ.get("TRIP_EV_AUTO", "1") == "0" or not _trip_ev_key():
+        if not _TRIP_EV["busy"] and (os.environ.get("TRIP_EV_AUTO", "1") == "0" or not _trip_ev_key()):
+            why = "TRIP_EV_AUTO=0 (자동 받기 꺼짐)" if os.environ.get("TRIP_EV_AUTO", "1") == "0" else "EV_CHARGER_KEY·DATA_GO_KR_KEY 둘 다 없음"
+            if _TRIP_EV["note"] != f"안 받음: {why}":
+                _TRIP_EV["note"] = f"안 받음: {why}"
+                ops_log(f"[자료 갱신] 전기차 충전소 안 받음: {why}", now=True)
+            return _TRIP_EV["db"]
+        if _TRIP_EV["busy"]:
             return _TRIP_EV["db"]
         at = _TRIP_EV["at"]
         if not at:
@@ -20097,6 +20108,7 @@ def trip_ev_load():
                 lk = _sr_store_get(TRIP_EV_LOCK_OBJ)
                 if lk and now - float(lk[0].decode() or 0) < 30 * 60:
                     due = False                                  # 다른 서버 프로세스가 받는 중
+                    _TRIP_EV["note"] = "다른 서버 프로세스가 받는 중이라 기다림"
             except Exception:
                 pass
         if due:
@@ -20144,7 +20156,9 @@ def _trip_ev_loop():
         try:
             trip_ev_load()
         except Exception as e:
-            print("전기차 충전소 자료 확인 실패:", e)
+            if _TRIP_EV.get("loop_err") != str(e):           # 같은 오류는 한 번만 남김 (기록이 밀려나지 않게)
+                _TRIP_EV["loop_err"] = str(e)
+                ops_log(f"전기차 충전소 자료 확인 실패: {e}", now=True)
         time.sleep(600)
 
 
