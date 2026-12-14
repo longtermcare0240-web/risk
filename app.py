@@ -11082,7 +11082,58 @@ def _ops_watch():
             pass
 
 
-threading.Thread(target=_ops_watch, daemon=True).start()
+# ===== 뒤에서 도는 작업(운영 기록·새벽 갱신·전기차 확인)은 요청 받는 서버 프로세스에서만 =====
+# gunicorn이 앱을 관리 프로세스(master)에서 먼저 읽고 일꾼 프로세스(worker)를 복제해 띄우면,
+# 여기서 바로 시작한 작업은 관리 프로세스에서만 돌고 일꾼은 요청을 받으며 따로 자료를 만듦
+# → 앱이 두 벌로 돌아 메모리가 512MB를 넘어 서버가 죽고(12-15 02:04·07:09), 운영 기록도 서로 덮어씀
+# → 관리 프로세스에서는 시작하지 않고, 일꾼 프로세스가 복제돼 뜰 때 그 안에서 시작
+import sys as _bg_sys
+
+
+def _bg_in_gunicorn_master():
+    """지금 gunicorn 관리 프로세스가 앱을 미리 읽는 중인지 (일꾼 안에서 읽는 중이거나 python app.py면 False)"""
+    if "gunicorn" not in " ".join(_bg_sys.argv):
+        return False
+    f = _bg_sys._getframe()
+    while f is not None:
+        fn = f.f_code.co_filename.replace("\\", "/")
+        if "gunicorn/workers/" in fn:
+            return False
+        f = f.f_back
+    return True
+
+
+_BG_TARGETS = []
+_BG_STARTED = {"pid": 0}
+_BG_MASTER_PID = os.getpid() if _bg_in_gunicorn_master() else 0
+
+
+def _bg_run_all():
+    if _BG_STARTED["pid"] == os.getpid():
+        return
+    _BG_STARTED["pid"] = os.getpid()
+    for t in _BG_TARGETS:
+        threading.Thread(target=t, daemon=True).start()
+
+
+def _bg_after_fork():
+    if _BG_MASTER_PID and os.getppid() == _BG_MASTER_PID:
+        _bg_run_all()
+
+
+if _BG_MASTER_PID:
+    os.register_at_fork(after_in_child=_bg_after_fork)
+
+
+def _bg_start(target):
+    """뒤에서 도는 작업 등록. 관리 프로세스면 일꾼이 뜰 때 시작, 아니면 바로 시작"""
+    _BG_TARGETS.append(target)
+    if not _BG_MASTER_PID:
+        _BG_STARTED["pid"] = os.getpid()
+        threading.Thread(target=target, daemon=True).start()
+
+
+_bg_start(_ops_watch)
 
 
 def _sr_heartbeat(force=False):
@@ -11226,7 +11277,7 @@ def _sr_night_loop():
 
 
 if os.environ.get("SR_LIVE_AUTO", "1") != "0":
-    threading.Thread(target=_sr_night_loop, daemon=True).start()
+    _bg_start(_sr_night_loop)
 
 
 def sr_live_tick(excel_counts):
@@ -20163,7 +20214,7 @@ def _trip_ev_loop():
 
 
 if os.environ.get("TRIP_EV_AUTO", "1") != "0":
-    threading.Thread(target=_trip_ev_loop, daemon=True).start()
+    _bg_start(_trip_ev_loop)
 
 
 @trip_bp.get("/ev", endpoint="ev_page")
